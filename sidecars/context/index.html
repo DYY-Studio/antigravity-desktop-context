@@ -667,11 +667,12 @@
     const sinfo = r.subagent_info || {};
     const label = sinfo.role || sinfo.type_name || r.conversation_id.slice(0, 8);
     const typeTag = sinfo.type_name && sinfo.role ? ` <span class="dim">(${esc(sinfo.type_name)})</span>` : '';
-    const backTarget = parentId === conversationId ? '' : parentId;
+    const inPanelPreview = Boolean(targetId && r.conversation_id !== conversationId);
+    const backTarget = !parentId || parentId === conversationId ? '' : parentId;
     return `<div class="nav-bar">
-      ${parentId ? `<button type="button" class="btn-xs" data-action="inspect" data-id="${esc(backTarget)}" title="Return to parent conversation context">← Parent</button>` : ''}
+      ${inPanelPreview ? `<button type="button" class="btn-xs" data-action="inspect" data-id="${esc(backTarget)}" title="Return to parent conversation context">← Parent</button>` : ''}
       <div class="nav-meta" title="${esc(label)}"><span class="dim">Subagent:</span> <span class="nav-role">${esc(label)}</span>${typeTag}</div>
-      <button type="button" class="btn-xs" data-action="open-chat" data-id="${esc(r.conversation_id)}" title="Open this subagent conversation in the main window">Open ↗</button>
+      ${inPanelPreview ? `<button type="button" class="btn-xs" data-action="open-chat" data-id="${esc(r.conversation_id)}" title="Open this subagent conversation in the main window">Open ↗</button>` : ''}
     </div>`;
   }
 

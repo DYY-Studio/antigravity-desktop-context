@@ -619,19 +619,27 @@ class ReportTest(unittest.TestCase):
 
         main_mjs = SCRIPT.parent / "main.mjs"
         js_code = (
-            f"import {{ evaluateLifecycleHook }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"import {{ evaluateLifecycleHook, readHookConfig, writeHookConfig }} from {json.dumps(main_mjs.as_uri())};\n"
             f"const stateMap = {{}};\n"
             f"const dbPath = {json.dumps(str(self.db_path))};\n"
             f"const r1 = evaluateLifecycleHook('PostInvocation', {{ initialNumSteps: 0 }}, {{ dbPath, stateMap, config: {{ agentAlert: 'tiered' }} }});\n"
             f"const r2 = evaluateLifecycleHook('PostInvocation', {{ initialNumSteps: 0 }}, {{ dbPath, stateMap, config: {{ agentAlert: 'tiered' }} }});\n"
             f"const rCrit = evaluateLifecycleHook('PostInvocation', {{ initialNumSteps: 0 }}, {{ dbPath, stateMap: {{}}, config: {{ agentAlert: 'critical' }} }});\n"
-            f"console.log(JSON.stringify({{ r1, r2, rCrit }}));\n"
+            f"writeHookConfig({{ sectionOrder: ['activity', 'subagents', 'invalid_sec'], hiddenSections: ['system_files', 'bogus'] }});\n"
+            f"const cfg = readHookConfig();\n"
+            f"console.log(JSON.stringify({{ r1, r2, rCrit, cfg }}));\n"
         )
-        out = subprocess.check_output(["node", "--input-type=module", "-e", js_code], text=True)
+        node_env = dict(os.environ, ANTIGRAVITY_GEMINI_DIR=str(self.home))
+        out = subprocess.check_output(["node", "--input-type=module", "-e", js_code], text=True, env=node_env)
         parsed = json.loads(out)
         self.assertIn("87.1%", parsed["r1"]["injectSteps"][0]["ephemeralMessage"])
         self.assertEqual(parsed["r2"], {})  # deduplicated within the same warn85 tier
         self.assertEqual(parsed["rCrit"], {})  # suppressed when mode is critical (>=95%)
+        self.assertEqual(
+            parsed["cfg"]["sectionOrder"],
+            ["activity", "subagents", "grid", "token_usage", "checkpoints", "context_files", "system_files"],
+        )
+        self.assertEqual(parsed["cfg"]["hiddenSections"], ["system_files"])
 
 
 class FormatTest(unittest.TestCase):

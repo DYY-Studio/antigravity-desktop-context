@@ -27,6 +27,8 @@ const CATALOG_PATH = join(DATA_DIR, 'model-catalog.json');
 const CATALOG_TTL_MS = 10 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_AGENT_ALERTS = new Set(['off', 'critical', 'tiered']);
+export const DEFAULT_SECTIONS = ['grid', 'token_usage', 'activity', 'subagents', 'checkpoints', 'context_files', 'system_files'];
+const VALID_SECTIONS = new Set(DEFAULT_SECTIONS);
 const TIER_RANK = { normal: 0, warn85: 1, crit95: 2, exceeded100: 3 };
 
 // --- protobuf wire reader (for fast zero-spawn hook checks) -------------------
@@ -132,13 +134,47 @@ export class WireMsg {
 
 // --- hook config & state persistence -----------------------------------------
 
+function normalizeSectionOrder(raw) {
+  const seen = new Set();
+  const out = [];
+  if (Array.isArray(raw)) {
+    for (const id of raw) {
+      if (typeof id === 'string' && VALID_SECTIONS.has(id) && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+      }
+    }
+  }
+  for (const id of DEFAULT_SECTIONS) {
+    if (!seen.has(id)) out.push(id);
+  }
+  return out;
+}
+
+function normalizeHiddenSections(raw) {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set();
+  for (const id of raw) {
+    if (typeof id === 'string' && VALID_SECTIONS.has(id)) seen.add(id);
+  }
+  return Array.from(seen);
+}
+
 export function readHookConfig() {
-  const defaults = { agentAlert: 'tiered' };
+  const defaults = {
+    agentAlert: 'tiered',
+    sectionOrder: [...DEFAULT_SECTIONS],
+    hiddenSections: [],
+  };
   try {
     if (!existsSync(CONFIG_PATH)) return defaults;
     const parsed = JSON.parse(readFileSync(CONFIG_PATH, 'utf8'));
     const agentAlert = VALID_AGENT_ALERTS.has(parsed?.agentAlert) ? parsed.agentAlert : defaults.agentAlert;
-    return { agentAlert };
+    return {
+      agentAlert,
+      sectionOrder: normalizeSectionOrder(parsed?.sectionOrder),
+      hiddenSections: normalizeHiddenSections(parsed?.hiddenSections),
+    };
   } catch {
     return defaults;
   }
@@ -148,6 +184,8 @@ export function writeHookConfig(patch) {
   const current = readHookConfig();
   const next = {
     agentAlert: VALID_AGENT_ALERTS.has(patch?.agentAlert) ? patch.agentAlert : current.agentAlert,
+    sectionOrder: patch?.sectionOrder !== undefined ? normalizeSectionOrder(patch.sectionOrder) : current.sectionOrder,
+    hiddenSections: patch?.hiddenSections !== undefined ? normalizeHiddenSections(patch.hiddenSections) : current.hiddenSections,
   };
   mkdirSync(PLUGIN_STATE_DIR, { recursive: true });
   writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2));

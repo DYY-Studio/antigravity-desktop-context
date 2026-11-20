@@ -726,6 +726,34 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(r_mt["recent_steps"][-1]["label"], "Run: Run pytest (+2)")
         self.assertEqual(r_mt["recent_steps"][-1]["active_tool_started_at"], 3205.0)
 
+        # 5. Detached background tasks (STATUS_RUNNING / later STATUS_CANCELED) do not block Waiting TTFT or stick as running
+        bg_db_path = self.home / "bg_task.db"
+        bg_db = ConversationDB(bg_db_path)
+        bg_db.step(PLANNER_RESPONSE, metadata=f(1, f(1, 3300)), payload_field=P_PLANNER, payload=planner("Start daemon"))
+        bg_db.step(
+            GENERIC,
+            metadata=m(f(1, f(1, 3301)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "node server.mjs", "toolSummary": "Start server"}))))),
+            payload_field=140,
+            payload=f(2, f(1, "Tool is running as a background task with task id: conv/task-1\n")),
+            status=2,  # RUNNING in background while executor already moved on
+        )
+        bg_db.close()
+        r_bg = json.loads(subprocess.check_output([sys.executable, str(SCRIPT), "--db", str(bg_db_path), "--json"], text=True))
+        self.assertFalse(r_bg["has_inflight_step"])
+        self.assertIsNone(r_bg["last_step_at"])
+        self.assertEqual(r_bg["recent_steps"][-1]["status"], "done")
+
+        js_bg = (
+            f"import {{ applyLiveAgentState }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const c = {json.dumps(r_bg)};\n"
+            f"applyLiveAgentState(c, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 3 }});\n"
+            f"console.log(JSON.stringify(c));\n"
+        )
+        synced_bg = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_bg], text=True))
+        self.assertEqual(synced_bg["state"], "waiting_ttft")
+        self.assertEqual(synced_bg["recent_steps"][-1]["phase"], "waiting_ttft")
+        self.assertEqual(synced_bg["recent_steps"][-2]["status"], "done")
+
 
 class FormatTest(unittest.TestCase):
     def test_model_label(self):

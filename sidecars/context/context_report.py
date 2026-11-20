@@ -1101,8 +1101,19 @@ def extract_tool_call(step: Step) -> tuple[str, dict]:
     return tool, args
 
 
+BG_TASK_MARKER = "Tool is running as a background task"
+
+
+def _is_detached_background_step(step: Step) -> bool:
+    if step.generic_pb is not None:
+        res = step.generic_pb.msg(2)
+        if res is not None and BG_TASK_MARKER in res.str(1):
+            return True
+    return False
+
+
 def summarize_step(step: Step, is_subagent: bool = False) -> dict | None:
-    status_name = STEP_STATUS_NAMES.get(step.status, "done")
+    status_name = "done" if _is_detached_background_step(step) else STEP_STATUS_NAMES.get(step.status, "done")
     tool, args = extract_tool_call(step)
 
     if tool in ("read_file", "view_file") or (step.type == 8 and not tool):
@@ -1455,7 +1466,12 @@ def _finalize_llm_entry(entry: dict) -> dict:
     return entry
 
 
-def aggregate_observed_steps(steps: list[Step], gen: Msg | None = None, is_subagent: bool = False) -> list[dict]:
+def aggregate_observed_steps(
+    steps: list[Step],
+    gen: Msg | None = None,
+    is_subagent: bool = False,
+    term_step_idx: int = -1,
+) -> list[dict]:
     entries: list[dict] = []
     active_llm: dict | None = None
     last_pr_entry: dict | None = None
@@ -1538,7 +1554,7 @@ def aggregate_observed_steps(steps: list[Step], gen: Msg | None = None, is_subag
                 "idx": step.pos,
                 "end_idx": step.pos,
                 "kind": "tool",
-                "phase": "running" if step.status in INFLIGHT_STEP_STATUSES else "done",
+                "phase": "running" if tsum["status"] in ("running", "pending", "waiting", "generating") else "done",
                 "status": tsum["status"],
                 "tool": tsum["tool"],
                 "label": tsum["label"],
@@ -1584,8 +1600,11 @@ def aggregate_observed_steps(steps: list[Step], gen: Msg | None = None, is_subag
                 last_pr_entry["ttft_seconds"] = round(g_ttft, 2)
                 last_pr_entry["duration_seconds"] = round(g_dur, 2)
 
-    for e in entries:
+    for idx_e, e in enumerate(entries):
         if e["kind"] == "llm":
+            if (idx_e < len(entries) - 1 or (term_step_idx >= 0 and term_step_idx >= e["end_idx"])) and e["status"] == "running":
+                e["status"] = "done"
+                e.pop("active_tool_started_at", None)
             _finalize_llm_entry(e)
     return entries
 
@@ -1610,9 +1629,21 @@ def collect_activity_summary(
                 has_reported = True
 
     last_step = steps[-1] if steps else None
-    has_inflight_step = bool(last_step is not None and last_step.status in INFLIGHT_STEP_STATUSES)
+    last_detached_bg = bool(last_step is not None and _is_detached_background_step(last_step))
+    last_terminated = bool(last_step is not None and term_step_idx >= 0 and term_step_idx >= last_step.pos)
+    has_inflight_step = bool(
+        last_step is not None
+        and last_step.status in INFLIGHT_STEP_STATUSES
+        and not last_detached_bg
+        and not last_terminated
+    )
     last_step_is_compact_cmd = bool(last_step is not None and _is_compact_user_input(last_step))
-    last_ts = _step_last_timestamp(last_step) if last_step is not None else 0.0
+    if last_step is not None and not (
+        last_detached_bg and pb_seconds(last_step.md.msg(7)) == 0.0 and pb_seconds(last_step.md.msg(8)) == 0.0
+    ):
+        last_ts = _step_last_timestamp(last_step)
+    else:
+        last_ts = 0.0
     last_step_at = round(last_ts, 2) if last_ts > 0.0 else None
     cur_start_ts = _step_start_timestamp(last_step) if (has_inflight_step and last_step is not None) else 0.0
     current_step_started_at = round(cur_start_ts, 2) if cur_start_ts > 0.0 else None
@@ -1625,13 +1656,13 @@ def collect_activity_summary(
         state = "compacting"
     elif has_inflight_step and last_summary is not None and last_summary["status"] == "waiting_ttft":
         state = "waiting_ttft"
-    elif last_step is not None and last_step.status == STATUS_GENERATING:
+    elif has_inflight_step and last_step is not None and last_step.status == STATUS_GENERATING:
         state = "generating"
     elif has_inflight_step:
         state = "generating" if (last_summary is not None and last_summary["status"] == "generating") else "running"
-    elif last_step is not None and last_step.status in (STATUS_ERROR, STATUS_INVALID):
+    elif last_step is not None and not last_detached_bg and last_step.status in (STATUS_ERROR, STATUS_INVALID):
         state = "error"
-    elif last_step is not None and last_step.status in (STATUS_CANCELED, STATUS_INTERRUPTED, STATUS_HALTED):
+    elif last_step is not None and not last_detached_bg and last_step.status in (STATUS_CANCELED, STATUS_INTERRUPTED, STATUS_HALTED):
         state = "canceled"
     elif term_reason_code == 1:
         state = "error"
@@ -1669,7 +1700,7 @@ def collect_activity_summary(
     else:
         current_action = "Idle"
 
-    observed = aggregate_observed_steps(steps, gen, is_subagent=is_subagent)
+    observed = aggregate_observed_steps(steps, gen, is_subagent=is_subagent, term_step_idx=term_step_idx)
     return {
         "state": state,
         "termination_reason": term_reason,

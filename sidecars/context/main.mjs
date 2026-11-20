@@ -704,10 +704,17 @@ export function applyLiveAgentState(target, live, isSubagent = false) {
     if (liveSteps > dbSteps) target.step_count = liveSteps;
 
     if (target.has_inflight_step) {
-      if (!ACTIVE_SUBAGENT_STATES.has(target.state)) {
-        target.state = 'running';
+      if (!(target.state === 'running' && liveSteps > dbSteps)) {
+        if (!ACTIVE_SUBAGENT_STATES.has(target.state)) {
+          target.state = 'running';
+        }
+        return;
       }
-      return;
+      const prevTail = Array.isArray(target.recent_steps) ? target.recent_steps[target.recent_steps.length - 1] : null;
+      if (prevTail && prevTail.status === 'running') {
+        prevTail.status = 'done';
+        delete prevTail.active_tool_started_at;
+      }
     }
 
     if (dbSteps === 0 && liveSteps === 0) {
@@ -814,6 +821,14 @@ export function applyLiveAgentState(target, live, isSubagent = false) {
     } else if (ACTIVE_SUBAGENT_STATES.has(target.state)) {
       target.state = 'idle';
       target.current_step_started_at = null;
+    }
+    if (Array.isArray(target.recent_steps) && target.recent_steps.length) {
+      const tail = target.recent_steps[target.recent_steps.length - 1];
+      if (tail && ACTIVE_SUBAGENT_STATES.has(tail.status)) {
+        tail.status = 'done';
+        tail.phase = 'done';
+        delete tail.active_tool_started_at;
+      }
     }
   }
 }

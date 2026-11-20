@@ -625,9 +625,13 @@ class ReportTest(unittest.TestCase):
             f"const r1 = evaluateLifecycleHook('PostInvocation', {{ initialNumSteps: 0 }}, {{ dbPath, stateMap, config: {{ agentAlert: 'tiered' }} }});\n"
             f"const r2 = evaluateLifecycleHook('PostInvocation', {{ initialNumSteps: 0 }}, {{ dbPath, stateMap, config: {{ agentAlert: 'tiered' }} }});\n"
             f"const rCrit = evaluateLifecycleHook('PostInvocation', {{ initialNumSteps: 0 }}, {{ dbPath, stateMap: {{}}, config: {{ agentAlert: 'critical' }} }});\n"
-            f"writeHookConfig({{ sectionOrder: ['activity', 'subagents', 'invalid_sec'], hiddenSections: ['system_files', 'bogus'] }});\n"
+            f"writeHookConfig({{ activityLimit: 2, sectionOrder: ['activity', 'subagents', 'invalid_sec'], hiddenSections: ['system_files', 'bogus'] }});\n"
             f"const cfg = readHookConfig();\n"
-            f"console.log(JSON.stringify({{ r1, r2, rCrit, cfg }}));\n"
+            f"writeHookConfig({{ activityLimit: 99 }});\n"
+            f"const cfgInvalid = readHookConfig();\n"
+            f"writeHookConfig({{ activityLimit: 'all' }});\n"
+            f"const cfgAll = readHookConfig();\n"
+            f"console.log(JSON.stringify({{ r1, r2, rCrit, cfg, cfgInvalid, cfgAll }}));\n"
         )
         node_env = dict(os.environ, ANTIGRAVITY_GEMINI_DIR=str(self.home))
         out = subprocess.check_output(["node", "--input-type=module", "-e", js_code], text=True, env=node_env)
@@ -635,6 +639,9 @@ class ReportTest(unittest.TestCase):
         self.assertIn("87.1%", parsed["r1"]["injectSteps"][0]["ephemeralMessage"])
         self.assertEqual(parsed["r2"], {})  # deduplicated within the same warn85 tier
         self.assertEqual(parsed["rCrit"], {})  # suppressed when mode is critical (>=95%)
+        self.assertEqual(parsed["cfg"]["activityLimit"], 2)
+        self.assertEqual(parsed["cfgInvalid"]["activityLimit"], 8)
+        self.assertEqual(parsed["cfgAll"]["activityLimit"], "all")
         self.assertEqual(
             parsed["cfg"]["sectionOrder"],
             ["activity", "subagents", "grid", "token_usage", "checkpoints", "context_files", "system_files"],

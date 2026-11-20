@@ -27,6 +27,7 @@ const CATALOG_PATH = join(DATA_DIR, 'model-catalog.json');
 const CATALOG_TTL_MS = 10 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VALID_AGENT_ALERTS = new Set(['off', 'critical', 'tiered']);
+const VALID_ACTIVITY_LIMITS = new Set([1, 2, 4, 8, 'all']);
 export const DEFAULT_SECTIONS = ['grid', 'token_usage', 'activity', 'subagents', 'checkpoints', 'context_files', 'system_files'];
 const VALID_SECTIONS = new Set(DEFAULT_SECTIONS);
 const TIER_RANK = { normal: 0, warn85: 1, crit95: 2, exceeded100: 3 };
@@ -160,9 +161,16 @@ function normalizeHiddenSections(raw) {
   return Array.from(seen);
 }
 
+function normalizeActivityLimit(raw) {
+  if (raw === 'all') return 'all';
+  const n = typeof raw === 'number' ? raw : (typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : NaN);
+  return VALID_ACTIVITY_LIMITS.has(n) ? n : 8;
+}
+
 export function readHookConfig() {
   const defaults = {
     agentAlert: 'tiered',
+    activityLimit: 8,
     sectionOrder: [...DEFAULT_SECTIONS],
     hiddenSections: [],
   };
@@ -172,6 +180,7 @@ export function readHookConfig() {
     const agentAlert = VALID_AGENT_ALERTS.has(parsed?.agentAlert) ? parsed.agentAlert : defaults.agentAlert;
     return {
       agentAlert,
+      activityLimit: normalizeActivityLimit(parsed?.activityLimit),
       sectionOrder: normalizeSectionOrder(parsed?.sectionOrder),
       hiddenSections: normalizeHiddenSections(parsed?.hiddenSections),
     };
@@ -184,6 +193,7 @@ export function writeHookConfig(patch) {
   const current = readHookConfig();
   const next = {
     agentAlert: VALID_AGENT_ALERTS.has(patch?.agentAlert) ? patch.agentAlert : current.agentAlert,
+    activityLimit: patch?.activityLimit !== undefined ? normalizeActivityLimit(patch.activityLimit) : current.activityLimit,
     sectionOrder: patch?.sectionOrder !== undefined ? normalizeSectionOrder(patch.sectionOrder) : current.sectionOrder,
     hiddenSections: patch?.hiddenSections !== undefined ? normalizeHiddenSections(patch.hiddenSections) : current.hiddenSections,
   };

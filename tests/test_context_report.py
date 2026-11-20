@@ -708,6 +708,24 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(synced["c2"]["current_action"], "Waiting for first token…")
         self.assertEqual(synced["c2"]["recent_steps"][-1]["phase"], "waiting_ttft")
 
+        # 4. Multi-tool LLM turn with a running child tool surfaces the active tool in recent_steps[-1]
+        mt_db_path = self.home / "multi_tool_running.db"
+        mt_db = ConversationDB(mt_db_path)
+        mt_db.step(PLANNER_RESPONSE, metadata=f(1, f(1, 3200)), payload_field=P_PLANNER, payload=planner("Checking"))
+        mt_db.step(GENERIC, metadata=m(f(1, f(1, 3201)), f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": "/repo/a.py"}))))))
+        mt_db.step(GENERIC, metadata=m(f(1, f(1, 3202)), f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": "/repo/b.py"}))))))
+        mt_db.step(
+            GENERIC,
+            metadata=m(f(1, f(1, 3205)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "pytest", "toolSummary": "Run pytest"}))))),
+            status=2,  # RUNNING
+        )
+        mt_db.close()
+        r_mt = json.loads(subprocess.check_output([sys.executable, str(SCRIPT), "--db", str(mt_db_path), "--json"], text=True))
+        self.assertEqual(r_mt["recent_steps"][-1]["status"], "running")
+        self.assertEqual(r_mt["recent_steps"][-1]["tool"], "run_command")
+        self.assertEqual(r_mt["recent_steps"][-1]["label"], "Run: Run pytest (+2)")
+        self.assertEqual(r_mt["recent_steps"][-1]["active_tool_started_at"], 3205.0)
+
 
 class FormatTest(unittest.TestCase):
     def test_model_label(self):

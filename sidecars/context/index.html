@@ -191,7 +191,7 @@
     margin: 0;
     min-width: 0;
     justify-content: flex-start;
-    align-items: baseline;
+    align-items: center;
     gap: 5px;
   }
   .sec-head h2 .hint {
@@ -352,32 +352,6 @@
     background: var(--surface);
     overflow: hidden;
   }
-  .act-banner {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 10px;
-    border-bottom: 1px solid var(--line);
-    font-size: 11.5px;
-  }
-  .act-banner.is-empty { border-bottom: none; }
-  .act-banner.is-active {
-    background: color-mix(in srgb, var(--c-agent) 7%, transparent);
-  }
-  .act-banner.is-waiting {
-    background: color-mix(in srgb, var(--c-warn) 7%, transparent);
-  }
-  .act-banner.is-compacting {
-    background: color-mix(in srgb, var(--c-custom) 8%, transparent);
-  }
-  .act-cur-main {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    flex: 1;
-  }
   .act-cur-idx {
     color: var(--dim);
     font-size: 11px;
@@ -387,18 +361,25 @@
     color: var(--fg);
     font-weight: 500;
   }
-  .act-cur-text {
-    color: var(--fg);
-    font-weight: 500;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
   .act-steps, .step-list {
     display: flex;
     flex-direction: column;
   }
-  .act-steps { padding: 1px 10px 3px; }
+  .act-steps > .step-item { padding: 6px 10px; }
+  .act-steps > .step-item.is-active {
+    background: color-mix(in srgb, var(--c-agent) 7%, transparent);
+  }
+  .act-steps > .step-item.is-waiting {
+    background: color-mix(in srgb, var(--c-warn) 7%, transparent);
+  }
+  .act-steps > .step-item.is-compacting {
+    background: color-mix(in srgb, var(--c-custom) 8%, transparent);
+  }
+  .act-empty {
+    padding: 7px 10px;
+    font-size: 11.5px;
+    color: var(--dim);
+  }
   .act-more {
     width: 100%;
     border: none;
@@ -801,6 +782,12 @@
     const dot = showDot ? `<span class="state-dot ${esc(status)}" aria-hidden="true"></span>` : '';
     const { tag, cls, text } = classifyStep(st);
     const isLiveStep = status === 'waiting_ttft' || status === 'generating' || status === 'compacting';
+    const rowTone = status === 'waiting_ttft'
+      ? ' is-waiting'
+      : (status === 'compacting' ? ' is-compacting' : (ACTIVE_STATES.has(status) ? ' is-active' : ''));
+    const toolElapsed = status === 'running' && Number(st.active_tool_started_at) > 0
+      ? `<span class="act-cur-elapsed" data-live-since="${Number(st.active_tool_started_at)}">${esc(fmtLiveElapsed(st.active_tool_started_at))}</span>`
+      : '';
     const hasMetrics = Boolean(st.has_usage || isLiveStep || st.ttft_seconds != null || st.duration_seconds != null);
     const startedAt = Number(st.started_at) > 0 ? Number(st.started_at) : 0;
     const clk = fmtStepClock(startedAt);
@@ -841,10 +828,10 @@
     } else if (st.kind === 'checkpoint' && timeHtml) {
       subRowHtml = `<div class="step-sub num">${timeHtml}</div>`;
     }
-    return `<li class="step-item">
+    return `<li class="step-item${rowTone}">
       <div class="step-top">
         <div class="step-head"><span class="step-tag ${cls}">${esc(tag)}</span><span class="step-lbl">${esc(text)}</span></div>
-        <span class="step-idx num">${dot}${esc(fmtStepIdx(st))}</span>
+        <span class="step-idx num">${toolElapsed}${dot}${esc(fmtStepIdx(st))}</span>
       </div>
       ${subRowHtml}
     </li>`;
@@ -856,12 +843,9 @@
     if (!totalRaw && !steps.length) return '';
     const state = r.state || 'idle';
     const stateLabel = STATE_LABELS[state] || state;
-    const isActive = ACTIVE_STATES.has(state);
-    const curAction = r.current_action || 'Idle';
-    const curIdx = Number.isInteger(r.current_step_idx) ? r.current_step_idx : -1;
-    const curStarted = isActive && Number(r.current_step_started_at) > 0 ? Number(r.current_step_started_at) : 0;
     const dur = fmtDur(r.duration_seconds);
     const metaParts = [];
+    if (state === 'error' || state === 'canceled' || state === 'starting') metaParts.push(stateLabel);
     if (r.observed_step_count) metaParts.push(`${r.observed_step_count} turns`);
     metaParts.push(`${totalRaw} steps`);
     if (dur) metaParts.push(dur);
@@ -884,31 +868,15 @@
     const toggleBtn = canCollapse
       ? `<button type="button" class="act-more num" data-action="toggle-main-steps">${showAllMainSteps ? 'Show less' : `Show all ${ordered.length} (${hiddenCount} older)`}</button>`
       : '';
-    const bannerText = isActive
-      ? curAction
-      : (curAction === 'Idle' ? 'Waiting for next prompt' : `Latest · ${curAction}`);
-    const bannerTone = state === 'waiting_ttft'
-      ? ' is-waiting'
-      : (state === 'compacting' ? ' is-compacting' : (isActive ? ' is-active' : ''));
-    const rightMeta = [];
-    if (curStarted > 0) rightMeta.push(`<span class="act-cur-elapsed" data-live-since="${curStarted}">${esc(fmtLiveElapsed(curStarted))}</span>`);
-    if (curIdx >= 0) rightMeta.push(`#${curIdx + 1}`);
+    const emptyText = state === 'starting' ? 'Initializing…' : 'Awaiting first model turn…';
 
     return `<section>
       <div class="sec-head">
-        <h2>Activity <span class="hint num">${esc(metaParts.join(' · '))}</span></h2>
+        <h2><span class="state-dot ${esc(state)}" aria-hidden="true"></span><span>Activity</span><span class="hint num">${esc(metaParts.join(' · '))}</span></h2>
         <div class="pills act-pills num" role="group" aria-label="Visible activity steps">${limitPills}</div>
       </div>
       <div class="act-card">
-        <div class="act-banner${bannerTone}${visibleSteps.length ? '' : ' is-empty'}">
-          <div class="act-cur-main">
-            <span class="state-dot ${esc(state)}" aria-hidden="true"></span>
-            <span class="state-pill ${esc(state)}">${esc(stateLabel)}</span>
-            <span class="act-cur-text">${esc(bannerText)}</span>
-          </div>
-          ${rightMeta.length ? `<span class="act-cur-idx num">${rightMeta.join(' · ')}</span>` : ''}
-        </div>
-        ${visibleSteps.length ? `<ul class="act-steps">${visibleSteps.map((st) => stepItem(st)).join('')}</ul>` : ''}
+        ${visibleSteps.length ? `<ul class="act-steps">${visibleSteps.map((st) => stepItem(st)).join('')}</ul>` : `<div class="act-empty">${esc(emptyText)}</div>`}
         ${toggleBtn}
       </div>
     </section>`;

@@ -1419,15 +1419,25 @@ def _finalize_llm_entry(entry: dict) -> dict:
         return entry
 
     if tools:
+        running_tool = (
+            next((t for t in reversed(tools) if t["status"] in ("running", "pending", "waiting", "generating")), None)
+            if entry.get("status") == "running"
+            else None
+        )
         t_labels = [t["label"] for t in tools]
-        if len(t_labels) == 1:
+        if running_tool is not None and len(tools) > 2:
+            entry["label"] = f"{running_tool['label']} (+{len(tools) - 1})"
+            entry["tool"] = running_tool["tool"]
+        elif len(t_labels) == 1:
             entry["label"] = t_labels[0]
+            entry["tool"] = tools[-1]["tool"]
         elif len(t_labels) == 2:
             entry["label"] = truncate_text(f"{t_labels[0]} · {t_labels[1]}", 62)
+            entry["tool"] = tools[-1]["tool"]
         else:
             head = truncate_text(f"{t_labels[0]} · {t_labels[1]}", 54)
             entry["label"] = f"{head} (+{len(t_labels) - 2})"
-        entry["tool"] = tools[-1]["tool"]
+            entry["tool"] = tools[-1]["tool"]
         detail_parts = [f"Response: {truncate_text(resp_line, 80)}"] if resp_line else []
         detail_parts.extend(t_labels)
         entry["detail"] = truncate_text(" · ".join(detail_parts), 160)
@@ -1512,8 +1522,12 @@ def aggregate_observed_steps(steps: list[Step], gen: Msg | None = None, is_subag
             active_llm["_tools"].append(tsum)
             active_llm["end_idx"] = step.pos
             t_status = tsum["status"]
-            if t_status in ("running", "pending", "waiting", "generating") and active_llm["status"] in ("done", "generating", "waiting_ttft"):
-                active_llm["status"] = "running"
+            if t_status in ("running", "pending", "waiting", "generating"):
+                t_start = _step_start_timestamp(step)
+                if t_start > 0.0:
+                    active_llm["active_tool_started_at"] = round(t_start, 2)
+                if active_llm["status"] in ("done", "generating", "waiting_ttft"):
+                    active_llm["status"] = "running"
             elif t_status == "error":
                 active_llm["status"] = "error"
             elif t_status == "canceled" and active_llm["status"] == "done":

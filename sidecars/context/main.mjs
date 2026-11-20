@@ -608,6 +608,10 @@ async function fetchLiveTrajectorySummaries() {
   }
 }
 
+function liveTrajectorySig(live) {
+  return live ? `${live.status || ''}:${live.stepCount || 0}:${live.latestExecutorTerminationReason || ''}` : '';
+}
+
 function subagentCacheSignature(activeId, liveSummaries, cachedSubagents) {
   const ids = new Set();
   if (Array.isArray(cachedSubagents)) {
@@ -624,35 +628,36 @@ function subagentCacheSignature(activeId, liveSummaries, cachedSubagents) {
   const parts = [];
   for (const id of Array.from(ids).sort()) {
     const subDb = join(CONVERSATIONS, `${id}.db`);
-    const live = liveSummaries[id];
-    const liveSig = live ? `${live.status || ''}:${live.stepCount || 0}:${live.latestExecutorTerminationReason || ''}` : '';
-    parts.push(`${id}@${fileStamp(subDb)}@${fileStamp(`${subDb}-wal`)}@${liveSig}`);
+    parts.push(`${id}@${fileStamp(subDb)}@${fileStamp(`${subDb}-wal`)}@${liveTrajectorySig(liveSummaries[id])}`);
   }
   return parts.join(';');
 }
 
 const ACTIVE_SUBAGENT_STATES = new Set(['running', 'generating', 'starting']);
 
+function applyLiveAgentState(target, live, isSubagent = false) {
+  if (!target || !live) return;
+  const status = live.status || '';
+  const term = live.latestExecutorTerminationReason || '';
+  if (status === 'CASCADE_RUN_STATUS_RUNNING' && target.state !== 'generating') {
+    target.state = 'running';
+  } else if (status === 'CASCADE_RUN_STATUS_IDLE') {
+    if (term.endsWith('ERROR')) {
+      target.state = 'error';
+    } else if (isSubagent && target.has_reported) {
+      target.state = 'reported';
+    } else if (term.endsWith('USER_CANCELED')) {
+      target.state = 'canceled';
+    } else if (target.state === 'running' || target.state === 'generating') {
+      target.state = 'idle';
+    }
+  }
+}
+
 function mergeLiveSubagentStates(subagents, liveSummaries) {
   if (!Array.isArray(subagents) || !subagents.length) return;
   for (const s of subagents) {
-    const live = liveSummaries[s.conversation_id];
-    if (!live) continue;
-    const status = live.status || '';
-    const term = live.latestExecutorTerminationReason || '';
-    if (status === 'CASCADE_RUN_STATUS_RUNNING' && s.state !== 'generating') {
-      s.state = 'running';
-    } else if (status === 'CASCADE_RUN_STATUS_IDLE') {
-      if (term.endsWith('ERROR')) {
-        s.state = 'error';
-      } else if (s.has_reported) {
-        s.state = 'reported';
-      } else if (term.endsWith('USER_CANCELED')) {
-        s.state = 'canceled';
-      } else if (s.state === 'running' || s.state === 'generating') {
-        s.state = 'idle';
-      }
-    }
+    applyLiveAgentState(s, liveSummaries[s.conversation_id], true);
   }
   subagents.sort((a, b) => {
     const aActive = ACTIVE_SUBAGENT_STATES.has(a.state);
@@ -681,8 +686,9 @@ async function report(conversationId, workspaceUri, targetId) {
   ]);
   const workspace = workspacePath(workspaceUri);
   const cached = cache.get(activeId);
+  const activeLiveSig = liveTrajectorySig(liveSummaries[activeId]);
   const subSig = subagentCacheSignature(activeId, liveSummaries, cached?.report?.subagents);
-  const key = [fileStamp(db), fileStamp(`${db}-wal`), fileStamp(SCRIPT), workspace, fileStamp(CATALOG_PATH), subSig, hostId].join('|');
+  const key = [fileStamp(db), fileStamp(`${db}-wal`), fileStamp(SCRIPT), workspace, fileStamp(CATALOG_PATH), activeLiveSig, subSig, hostId].join('|');
   if (cached && cached.key === key) {
     return { ...cached.report, hookConfig: readHookConfig() };
   }
@@ -702,6 +708,7 @@ async function report(conversationId, workspaceUri, targetId) {
   if (isChildOfHost && !parsed.parent_conversation_id) {
     parsed.parent_conversation_id = hostId;
   }
+  applyLiveAgentState(parsed, liveSummaries[activeId], Boolean(parsed.parent_conversation_id || parsed.subagent_info));
   const result = {
     ...parsed,
     host_conversation_id: hostId || activeId,

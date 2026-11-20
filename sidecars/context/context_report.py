@@ -1101,7 +1101,7 @@ def extract_tool_call(step: Step) -> tuple[str, dict]:
     return tool, args
 
 
-def summarize_step(step: Step) -> dict | None:
+def summarize_step(step: Step, is_subagent: bool = False) -> dict | None:
     status_name = STEP_STATUS_NAMES.get(step.status, "done")
     tool, args = extract_tool_call(step)
 
@@ -1178,7 +1178,7 @@ def summarize_step(step: Step) -> dict | None:
             "idx": step.pos,
             "status": status_name,
             "tool": "send_message",
-            "label": "Sent report to parent",
+            "label": "Sent report to parent" if is_subagent else "Sent message to agent",
             "detail": truncate_text(first_line, 80),
         }
 
@@ -1203,6 +1203,27 @@ def summarize_step(step: Step) -> dict | None:
             "tool": "call_mcp_tool",
             "label": f"MCP: {target}",
             "detail": "",
+        }
+
+    if tool == "ask_question" or step.type == 138:
+        qs = args.get("questions")
+        q0 = str(qs[0].get("question") or "").strip() if isinstance(qs, list) and qs and isinstance(qs[0], dict) else ""
+        return {
+            "idx": step.pos,
+            "status": status_name,
+            "tool": "ask_question",
+            "label": f"Ask: {truncate_text(q0, 44)}" if q0 else "Ask user question",
+            "detail": truncate_text(q0, 80),
+        }
+
+    if tool == "search_web" or step.type == 33:
+        q = str(args.get("query") or "").strip()
+        return {
+            "idx": step.pos,
+            "status": status_name,
+            "tool": "search_web",
+            "label": f"Web search: {truncate_text(q, 40)}" if q else "Web search",
+            "detail": truncate_text(q, 80),
         }
 
     if tool:
@@ -1247,6 +1268,299 @@ def summarize_step(step: Step) -> dict | None:
                 "detail": truncate_text(first_line, 80),
             }
     return None
+
+
+MAIN_RECENT_STEPS_MAX = 24
+SUBAGENT_RECENT_STEPS_MAX = 6
+
+
+def _extract_step_metrics(step: Step) -> dict:
+    inp = out_tok = cache_read = think_tok = resp_tok = 0
+    u = step.md.msg(9)
+    if u is not None:
+        inp, out_tok, cache_read = u.int(2), u.int(3), u.int(5)
+        think_tok, resp_tok = u.int(9), u.int(10)
+    if inp == 0 and out_tok == 0 and cache_read == 0:
+        for ri in step.md.msgs(28):
+            ru = ri.msg(2)
+            if ru is None:
+                continue
+            inp += ru.int(2)
+            out_tok += ru.int(3)
+            cache_read += ru.int(5)
+            think_tok += ru.int(9)
+            resp_tok += ru.int(10)
+    if out_tok > 0 and resp_tok == 0 and think_tok > 0:
+        resp_tok = max(0, out_tok - think_tok)
+
+    t_create = pb_seconds(step.md.msg(1))
+    t_view = pb_seconds(step.md.msg(6))
+    t_end = pb_seconds(step.md.msg(7)) or pb_seconds(step.md.msg(8))
+    ttft: float | None = None
+    dur: float | None = None
+    if t_create > 0.0 and t_end > t_create:
+        raw_dur = t_end - t_create
+        dur = round(raw_dur, 2)
+        if t_view >= t_create:
+            ttft = round(max(0.0, min(raw_dur, t_view - t_create)), 2)
+    elif t_create > 0.0 and t_view >= t_create:
+        ttft = round(max(0.0, t_view - t_create), 2)
+
+    return {
+        "has_usage": inp > 0 or out_tok > 0 or cache_read > 0,
+        "input_tokens": inp,
+        "output_tokens": out_tok,
+        "thinking_tokens": think_tok,
+        "response_tokens": resp_tok,
+        "cache_read_tokens": cache_read,
+        "ttft_seconds": ttft,
+        "duration_seconds": dur,
+    }
+
+
+def _first_clean_line(text: str) -> str:
+    return next((ln.lstrip("#>* ").strip() for ln in text.splitlines() if ln.strip()), "")
+
+
+def _finalize_llm_entry(entry: dict) -> dict:
+    tools: list[dict] = entry.pop("_tools", [])
+    resp_line: str = entry.pop("_resp_line", "")
+    think_line: str = entry.pop("_think_line", "")
+
+    if entry["status"] == "generating" and not tools:
+        entry["label"] = "Generating response…"
+        entry["detail"] = truncate_text(resp_line or think_line, 120)
+        return entry
+
+    if tools:
+        t_labels = [t["label"] for t in tools]
+        if len(t_labels) == 1:
+            entry["label"] = t_labels[0]
+        elif len(t_labels) == 2:
+            entry["label"] = truncate_text(f"{t_labels[0]} · {t_labels[1]}", 62)
+        else:
+            head = truncate_text(f"{t_labels[0]} · {t_labels[1]}", 54)
+            entry["label"] = f"{head} (+{len(t_labels) - 2})"
+        entry["tool"] = tools[-1]["tool"]
+        detail_parts = [f"Response: {truncate_text(resp_line, 80)}"] if resp_line else []
+        detail_parts.extend(t_labels)
+        entry["detail"] = truncate_text(" · ".join(detail_parts), 160)
+        return entry
+
+    if resp_line:
+        entry["label"] = f"Response: {truncate_text(resp_line, 48)}"
+        entry["detail"] = truncate_text(resp_line, 120)
+    elif think_line:
+        entry["label"] = f"Thinking: {truncate_text(think_line, 48)}"
+        entry["detail"] = truncate_text(think_line, 120)
+    else:
+        entry["label"] = "Model response"
+        entry["detail"] = ""
+    return entry
+
+
+def aggregate_observed_steps(steps: list[Step], gen: Msg | None = None, is_subagent: bool = False) -> list[dict]:
+    entries: list[dict] = []
+    active_llm: dict | None = None
+    last_pr_entry: dict | None = None
+    prev_pr_sig = (0, 0, 0)
+
+    for step in steps:
+        if step.type == 14 or step.payload(STEP_USER_INPUT) is not None:
+            active_llm = None
+            continue
+
+        if step.type == 23 or step.payload(STEP_CHECKPOINT) is not None:
+            active_llm = None
+            ck_sum = summarize_step(step, is_subagent=is_subagent)
+            if ck_sum is not None:
+                entries.append({
+                    "idx": step.pos,
+                    "end_idx": step.pos,
+                    "kind": "checkpoint",
+                    "status": ck_sum["status"],
+                    "tool": "checkpoint",
+                    "label": ck_sum["label"],
+                    "detail": ck_sum["detail"],
+                    **_extract_step_metrics(step),
+                })
+            continue
+
+        if step.type == 15 or step.payload(STEP_PLANNER_RESPONSE) is not None:
+            if last_pr_entry is not None and last_pr_entry["has_usage"]:
+                prev_pr_sig = (
+                    last_pr_entry["input_tokens"],
+                    last_pr_entry["output_tokens"],
+                    last_pr_entry["cache_read_tokens"],
+                )
+            pr = step.payload(STEP_PLANNER_RESPONSE)
+            resp_line = _first_clean_line(pr.str(1) if pr is not None else "")
+            think_line = _first_clean_line(pr.str(8) if pr is not None else "")
+            status_name = "generating" if step.status == STATUS_GENERATING else STEP_STATUS_NAMES.get(step.status, "done")
+            entry = {
+                "idx": step.pos,
+                "end_idx": step.pos,
+                "kind": "llm",
+                "status": status_name,
+                "tool": "response",
+                "label": "",
+                "detail": "",
+                "_tools": [],
+                "_resp_line": resp_line,
+                "_think_line": think_line,
+                **_extract_step_metrics(step),
+            }
+            entries.append(entry)
+            active_llm = entry
+            last_pr_entry = entry
+            continue
+
+        tsum = summarize_step(step, is_subagent=is_subagent)
+        if tsum is None:
+            continue
+        if active_llm is not None:
+            active_llm["_tools"].append(tsum)
+            active_llm["end_idx"] = step.pos
+            t_status = tsum["status"]
+            if t_status in ("running", "pending", "waiting", "generating") and active_llm["status"] == "done":
+                active_llm["status"] = "running"
+            elif t_status == "error":
+                active_llm["status"] = "error"
+            elif t_status == "canceled" and active_llm["status"] == "done":
+                active_llm["status"] = "canceled"
+        else:
+            entries.append({
+                "idx": step.pos,
+                "end_idx": step.pos,
+                "kind": "tool",
+                "status": tsum["status"],
+                "tool": tsum["tool"],
+                "label": tsum["label"],
+                "detail": tsum["detail"],
+                "has_usage": False,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "thinking_tokens": 0,
+                "response_tokens": 0,
+                "cache_read_tokens": 0,
+                "ttft_seconds": None,
+                "duration_seconds": None,
+            })
+
+    if last_pr_entry is not None and gen is not None:
+        chat = gen.msg(1)
+        gen_u = chat.msg(4) if chat is not None else None
+        if gen_u is not None:
+            g_in, g_out, g_cache = gen_u.int(2), gen_u.int(3), gen_u.int(5)
+            g_ttft = pb_seconds(chat.msg(11))
+            g_stream = pb_seconds(chat.msg(12))
+            g_dur = g_ttft + g_stream
+            cur_sig = (
+                last_pr_entry["input_tokens"],
+                last_pr_entry["output_tokens"],
+                last_pr_entry["cache_read_tokens"],
+            )
+            if not last_pr_entry["has_usage"] and (g_in > 0 or g_out > 0 or g_cache > 0) and (g_in, g_out, g_cache) != prev_pr_sig:
+                g_think, g_resp = gen_u.int(9), gen_u.int(10)
+                if g_out > 0 and g_resp == 0 and g_think > 0:
+                    g_resp = max(0, g_out - g_think)
+                last_pr_entry["has_usage"] = True
+                last_pr_entry["input_tokens"] = g_in
+                last_pr_entry["output_tokens"] = g_out
+                last_pr_entry["thinking_tokens"] = g_think
+                last_pr_entry["response_tokens"] = g_resp
+                last_pr_entry["cache_read_tokens"] = g_cache
+                if g_dur > 0.0:
+                    last_pr_entry["ttft_seconds"] = round(g_ttft, 2)
+                    last_pr_entry["duration_seconds"] = round(g_dur, 2)
+            elif cur_sig == (g_in, g_out, g_cache) and last_pr_entry["duration_seconds"] is None and g_dur > 0.0:
+                last_pr_entry["ttft_seconds"] = round(g_ttft, 2)
+                last_pr_entry["duration_seconds"] = round(g_dur, 2)
+
+    for e in entries:
+        if e["kind"] == "llm":
+            _finalize_llm_entry(e)
+    return entries
+
+
+def collect_activity_summary(
+    steps: list[Step],
+    gen: Msg | None,
+    created_at: int,
+    term_reason_code: int,
+    term_step_idx: int,
+    is_subagent: bool = False,
+    max_recent: int = MAIN_RECENT_STEPS_MAX,
+) -> dict:
+    start_ts, end_ts, duration = step_timestamps(steps, created_at)
+    raw_summaries: list[dict] = []
+    has_reported = False
+    for s in steps:
+        summary = summarize_step(s, is_subagent=is_subagent)
+        if summary is not None:
+            raw_summaries.append(summary)
+            if is_subagent and summary["tool"] == "send_message" and s.status == STATUS_DONE:
+                has_reported = True
+
+    last_step = steps[-1] if steps else None
+    term_reason = TERM_REASON_NAMES.get(term_reason_code, "")
+    executor_active = bool(steps and (term_step_idx < 0 or term_step_idx < len(steps) - 1))
+
+    if last_step is not None and last_step.status == STATUS_GENERATING:
+        state = "generating"
+    elif last_step is not None and last_step.status in (STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING):
+        state = "running"
+    elif last_step is not None and last_step.status in (STATUS_ERROR, STATUS_INVALID):
+        state = "error"
+    elif last_step is not None and last_step.status in (STATUS_CANCELED, STATUS_INTERRUPTED, STATUS_HALTED):
+        state = "canceled"
+    elif term_reason_code == 1:
+        state = "error"
+    elif is_subagent and has_reported:
+        state = "reported"
+    elif term_reason_code == 2:
+        state = "canceled"
+    elif executor_active:
+        state = "running"
+    elif not steps:
+        state = "starting"
+    else:
+        state = "idle"
+
+    current_step_idx = last_step.pos if last_step is not None else -1
+    if state == "generating":
+        current_action = "Generating response…"
+    elif raw_summaries:
+        if (
+            is_subagent
+            and len(raw_summaries) >= 2
+            and raw_summaries[-1]["tool"] == "response"
+            and raw_summaries[-2]["tool"] == "send_message"
+        ):
+            current_action = raw_summaries[-2]["label"]
+            current_step_idx = raw_summaries[-2]["idx"]
+        else:
+            current_action = raw_summaries[-1]["label"]
+            current_step_idx = raw_summaries[-1]["idx"]
+    elif not steps:
+        current_action = "Initializing…"
+    else:
+        current_action = "Idle"
+
+    observed = aggregate_observed_steps(steps, gen, is_subagent=is_subagent)
+    return {
+        "state": state,
+        "termination_reason": term_reason,
+        "has_reported": has_reported,
+        "step_count": len(steps),
+        "observed_step_count": len(observed),
+        "created_at": start_ts,
+        "last_active_at": end_ts,
+        "duration_seconds": duration,
+        "current_step_idx": current_step_idx,
+        "current_action": current_action,
+        "recent_steps": observed[-max_recent:] if max_recent > 0 else [],
+    }
 
 
 UUID_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"')
@@ -1339,6 +1653,7 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
             "termination_reason": "",
             "has_reported": False,
             "step_count": 0,
+            "observed_step_count": 0,
             "created_at": meta["created_at"],
             "last_active_at": meta["created_at"],
             "duration_seconds": 0,
@@ -1352,6 +1667,7 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
             "compacted": False,
             "cache_stats": empty_cache_stats(),
             "output_stats": empty_output_stats(),
+            "current_step_idx": -1,
             "current_action": "Initializing…",
             "recent_steps": [],
         }
@@ -1374,58 +1690,15 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
     req_budget = request_budget(gen) or (256_000 if limit > 256_000 else limit)
     budget_used = effective_budget_tokens(steps, gen, st)
     budget_pct = round(pct(budget_used, req_budget), 1) if req_budget else 0.0
-
-    start_ts, end_ts, duration = step_timestamps(steps, lineage["created_at"] or meta["created_at"])
-
-    summaries = []
-    has_reported = False
-    for s in steps:
-        summary = summarize_step(s)
-        if summary is not None:
-            summaries.append(summary)
-            if summary["tool"] == "send_message" and s.status == STATUS_DONE:
-                has_reported = True
-
-    last_step = steps[-1] if steps else None
-    term_reason = TERM_REASON_NAMES.get(term_reason_code, "")
-    executor_active = bool(steps and (term_step_idx < 0 or term_step_idx < len(steps) - 1))
-
-    if last_step is not None and last_step.status == STATUS_GENERATING:
-        state = "generating"
-    elif last_step is not None and last_step.status in (STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING):
-        state = "running"
-    elif last_step is not None and last_step.status in (STATUS_ERROR, STATUS_INVALID):
-        state = "error"
-    elif last_step is not None and last_step.status in (STATUS_CANCELED, STATUS_INTERRUPTED, STATUS_HALTED):
-        state = "canceled"
-    elif term_reason_code == 1:
-        state = "error"
-    elif has_reported:
-        state = "reported"
-    elif term_reason_code == 2:
-        state = "canceled"
-    elif executor_active:
-        state = "running"
-    elif not steps:
-        state = "starting"
-    else:
-        state = "idle"
-
-    if state == "generating":
-        current_action = "Generating response…"
-    elif summaries:
-        if (
-            len(summaries) >= 2
-            and summaries[-1]["tool"] == "response"
-            and summaries[-2]["tool"] == "send_message"
-        ):
-            current_action = summaries[-2]["label"]
-        else:
-            current_action = summaries[-1]["label"]
-    elif not steps:
-        current_action = "Initializing…"
-    else:
-        current_action = "Idle"
+    activity = collect_activity_summary(
+        steps,
+        gen,
+        lineage["created_at"] or meta["created_at"],
+        term_reason_code,
+        term_step_idx,
+        is_subagent=True,
+        max_recent=SUBAGENT_RECENT_STEPS_MAX,
+    )
 
     return {
         "conversation_id": sub_id,
@@ -1434,13 +1707,14 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
         "role": role,
         "type_name": type_name,
         "model": model,
-        "state": state,
-        "termination_reason": term_reason,
-        "has_reported": has_reported,
-        "step_count": len(steps),
-        "created_at": start_ts,
-        "last_active_at": end_ts,
-        "duration_seconds": duration,
+        "state": activity["state"],
+        "termination_reason": activity["termination_reason"],
+        "has_reported": activity["has_reported"],
+        "step_count": activity["step_count"],
+        "observed_step_count": activity["observed_step_count"],
+        "created_at": activity["created_at"],
+        "last_active_at": activity["last_active_at"],
+        "duration_seconds": activity["duration_seconds"],
         "used_tokens": st["total"],
         "budget_used_tokens": budget_used,
         "limit_tokens": limit,
@@ -1451,8 +1725,9 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
         "compacted": st["compacted"],
         "cache_stats": cache_stats,
         "output_stats": output_stats,
-        "current_action": current_action,
-        "recent_steps": summaries[-4:],
+        "current_step_idx": activity["current_step_idx"],
+        "current_action": activity["current_action"],
+        "recent_steps": activity["recent_steps"],
     }
 
 
@@ -1595,7 +1870,7 @@ def main():
         raise SystemExit(f"Conversation database not found: {db_path}")
 
     steps, gen = load(db_path)
-    tmb, _, _ = load_meta(db_path)
+    tmb, term_reason_code, term_step_idx = load_meta(db_path)
     lineage = parse_trajectory_lineage(tmb, conv_id)
 
     catalog = {}
@@ -1609,6 +1884,16 @@ def main():
     output_stats = collect_output_stats(steps, gen)
     model = catalog_entry.get("displayName") or model_name(gen)
     system_files = detect_system_files(os.path.expanduser("~"), args.workspace, args.app_dir)
+    is_subagent = bool(lineage["parent_conversation_id"] or lineage["subagent_info"])
+    activity = collect_activity_summary(
+        steps,
+        gen,
+        lineage["created_at"],
+        term_reason_code,
+        term_step_idx,
+        is_subagent=is_subagent,
+        max_recent=MAIN_RECENT_STEPS_MAX,
+    )
 
     subagent_metas = discover_subagents(conv_id, steps, db_path.parent)
     subagents = sort_subagents([collect_subagent_summary(m, db_path.parent, catalog) for m in subagent_metas])
@@ -1622,6 +1907,15 @@ def main():
             "root_conversation_id": lineage["root_conversation_id"],
             "subagent_info": lineage["subagent_info"],
             "model": model,
+            "state": activity["state"],
+            "termination_reason": activity["termination_reason"],
+            "has_reported": activity["has_reported"],
+            "step_count": activity["step_count"],
+            "observed_step_count": activity["observed_step_count"],
+            "duration_seconds": activity["duration_seconds"],
+            "current_step_idx": activity["current_step_idx"],
+            "current_action": activity["current_action"],
+            "recent_steps": activity["recent_steps"],
             "heading": stats_heading(st),
             "grid_segments": grid_segments(st),
             "checkpoint_view": checkpoint_view(st),

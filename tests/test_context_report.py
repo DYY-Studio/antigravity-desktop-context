@@ -474,6 +474,16 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(s1["current_action"], "Sent report to parent")
         self.assertEqual(s1["recent_steps"][0]["label"], "Read main.py (L1-50)")
         self.assertEqual(
+            (
+                s1["recent_steps"][-1]["input_tokens"],
+                s1["recent_steps"][-1]["output_tokens"],
+                s1["recent_steps"][-1]["cache_read_tokens"],
+                s1["recent_steps"][-1]["ttft_seconds"],
+                s1["recent_steps"][-1]["duration_seconds"],
+            ),
+            (10_000, 500, 40_000, 1.5, 5.0),
+        )
+        self.assertEqual(
             s1["cache_stats"],
             {
                 "turns": 1,
@@ -536,6 +546,52 @@ class ReportTest(unittest.TestCase):
             r["subagent_info"],
             {"type_name": "self", "role": "Database Debugger", "nesting_depth": 2},
         )
+
+    def test_main_agent_activity_and_aggregated_step_metrics(self):
+        self.db.step(USER_INPUT, payload_field=P_USER, payload=user_input("inspect and test"))
+        # Turn 1 (idx 1..3): LLM reasoning step + 2 tool executions (read_file + run_command)
+        self.db.step(
+            PLANNER_RESPONSE,
+            metadata=m(
+                f(1, f(1, 2000)),
+                f(6, m(f(1, 2001), f(2, 200_000_000))),
+                f(7, m(f(1, 2003), f(2, 800_000_000))),
+                f(9, usage(4_000, 220, 36_000, thinking=140, response=80)),
+            ),
+            payload_field=P_PLANNER,
+            payload=m(f(1, "Checking repo"), f(8, "Need to read config and run tests")),
+        )
+        self.db.step(
+            GENERIC,
+            metadata=f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": "/repo/config.py", "StartLine": 1, "EndLine": 40})))),
+        )
+        self.db.step(
+            GENERIC,
+            metadata=f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "pytest -q", "toolSummary": "Run pytest"})))),
+            status=2,  # RUNNING
+        )
+        self.db.generation(
+            [group(1, 8_000), group(7, 32_000, ("0: USER_INPUT", 32_000))],
+            max_context=256_000,
+            model="gemini-4-argon-medium",
+        )
+        r = self.report()
+        self.assertEqual(r["state"], "running")
+        self.assertEqual(r["step_count"], 4)
+        self.assertEqual(r["observed_step_count"], 1)
+        self.assertEqual(r["current_step_idx"], 3)
+        self.assertEqual(r["current_action"], "Run: Run pytest")
+        self.assertEqual(len(r["recent_steps"]), 1)
+        st0 = r["recent_steps"][0]
+        self.assertEqual((st0["idx"], st0["end_idx"], st0["status"]), (1, 3, "running"))
+        self.assertEqual(st0["label"], "Read config.py (L1-40) · Run: Run pytest")
+        self.assertEqual(st0["input_tokens"], 4_000)
+        self.assertEqual(st0["output_tokens"], 220)
+        self.assertEqual(st0["thinking_tokens"], 140)
+        self.assertEqual(st0["response_tokens"], 80)
+        self.assertEqual(st0["cache_read_tokens"], 36_000)
+        self.assertEqual(st0["ttft_seconds"], 1.2)
+        self.assertEqual(st0["duration_seconds"], 3.8)
 
     def test_effective_budget_tokens_and_lifecycle_hook(self):
         self.db.step(USER_INPUT, payload_field=P_USER, payload=user_input("initial prompt"))

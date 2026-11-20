@@ -462,43 +462,37 @@
     gap: 4px;
     color: var(--dim);
     font-size: 11px;
+    white-space: nowrap;
     flex: none;
   }
   .step-sub {
     display: flex;
     align-items: baseline;
-    justify-content: space-between;
     flex-wrap: wrap;
     gap: 2px 4px;
     font-size: 10.5px;
     color: var(--dim);
   }
-  .step-metrics {
-    display: grid;
-    grid-template-columns: 45px 44px 72px minmax(55px, max-content) minmax(47px, max-content);
-    justify-content: start;
-    gap: 2px 2px;
-  }
   .step-time {
-    margin-left: auto;
+    margin-inline-start: auto;
     flex: none;
     white-space: nowrap;
     color: var(--dim);
     opacity: .88;
   }
   .m-cell {
+    flex: 0 0 auto;
     white-space: nowrap;
-    overflow: clip;
-    text-overflow: ellipsis;
   }
-  .m-k { margin-right: 2px; opacity: .82; }
+  .m-in { min-inline-size: 48px; }
+  .m-out { min-inline-size: 51px; }
+  .m-cache { min-inline-size: 71px; }
+  .m-ttft { min-inline-size: 55px; }
+  .m-k { margin-inline-end: 2px; opacity: .82; }
   .m-cell strong { color: var(--fg); font-weight: 500; }
   .m-cell.is-zero strong { color: var(--dim); font-weight: 400; }
-  @container step-box (inline-size <= 322px) {
+  @container step-box (inline-size <= 346px) {
     .step-time .t-sec { display: none; }
-  }
-  @container step-box (inline-size <= 304px) {
-    .step-metrics { grid-template-columns: 78px 78px 78px; }
   }
 
   .files li { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 3px 0; }
@@ -818,13 +812,12 @@
         e2eValHtml = `<strong>${isLiveStep ? '…' : '—'}</strong>`;
       }
       subRowHtml = `<div class="step-sub num">
-        <div class="step-metrics">
-          <span class="m-cell${st.has_usage && st.input_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">In</span><strong>${esc(inText)}</strong></span>
-          <span class="m-cell${st.has_usage && st.output_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">Out</span><strong>${esc(outText)}</strong></span>
-          <span class="m-cell${st.has_usage && cacheVal > 0 ? '' : ' is-zero'}"><span class="m-k">Cache</span><strong>${esc(cacheText)}</strong></span>
-          <span class="m-cell"><span class="m-k">TTFT</span>${ttftValHtml}</span>
-          <span class="m-cell"><span class="m-k">E2E</span>${e2eValHtml}</span>
-        </div>${timeHtml}
+        <span class="m-cell m-in${st.has_usage && st.input_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">In</span><strong>${esc(inText)}</strong></span>
+        <span class="m-cell m-out${st.has_usage && st.output_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">Out</span><strong>${esc(outText)}</strong></span>
+        <span class="m-cell m-cache${st.has_usage && cacheVal > 0 ? '' : ' is-zero'}"><span class="m-k">Cache</span><strong>${esc(cacheText)}</strong></span>
+        <span class="m-cell m-ttft"><span class="m-k">TTFT</span>${ttftValHtml}</span>
+        <span class="m-cell"><span class="m-k">E2E</span>${e2eValHtml}</span>
+        ${timeHtml}
       </div>`;
     } else if (st.kind === 'checkpoint' && timeHtml) {
       subRowHtml = `<div class="step-sub num">${timeHtml}</div>`;

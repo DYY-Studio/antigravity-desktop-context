@@ -671,23 +671,139 @@ function subagentCacheSignature(activeId, liveSummaries, cachedSubagents) {
   return parts.join(';');
 }
 
-const ACTIVE_SUBAGENT_STATES = new Set(['running', 'generating', 'starting']);
+const ACTIVE_SUBAGENT_STATES = new Set(['running', 'generating', 'waiting_ttft', 'compacting', 'starting']);
+const inflightStartMap = new Map();
 
-function applyLiveAgentState(target, live, isSubagent = false) {
+function clearInflightStarts(convId) {
+  if (!convId) return;
+  const prefix = `${convId}:`;
+  for (const k of inflightStartMap.keys()) {
+    if (k.startsWith(prefix)) inflightStartMap.delete(k);
+  }
+}
+
+export function applyLiveAgentState(target, live, isSubagent = false) {
   if (!target || !live) return;
   const status = live.status || '';
   const term = live.latestExecutorTerminationReason || '';
-  if (status === 'CASCADE_RUN_STATUS_RUNNING' && target.state !== 'generating') {
-    target.state = 'running';
+  const convId = target.conversation_id || 'active';
+
+  if (status === 'CASCADE_RUN_STATUS_RUNNING') {
+    const dbSteps = Number(target.step_count) || 0;
+    const liveSteps = Number(live.stepCount) || 0;
+    if (liveSteps > dbSteps) target.step_count = liveSteps;
+
+    if (target.has_inflight_step) {
+      if (!ACTIVE_SUBAGENT_STATES.has(target.state)) {
+        target.state = 'running';
+      }
+      return;
+    }
+
+    if (dbSteps === 0 && liveSteps === 0) {
+      target.state = 'starting';
+      target.current_action = 'Initializing…';
+      return;
+    }
+
+    const reqBudget = Number(target.request_budget_tokens) || 0;
+    const budgetUsed = Number(target.budget_used_tokens) || 0;
+    const isAutoCompact = reqBudget > 0 && budgetUsed >= reqBudget;
+    const isCompacting = Boolean(target.last_step_is_compact_cmd || isAutoCompact);
+    const nextIdx = Math.max(dbSteps, liveSteps > dbSteps ? liveSteps - 1 : dbSteps);
+    if (nextIdx + 1 > (Number(target.step_count) || 0)) {
+      target.step_count = nextIdx + 1;
+    }
+
+    const nowSec = Math.round(Date.now() / 10) / 100;
+    const startKey = `${convId}:${nextIdx}:${isCompacting ? 'compact' : 'ttft'}`;
+    const prevTurnEndedAtTail = Number.isInteger(target.term_step_idx) && target.term_step_idx >= dbSteps - 1;
+    const lastAt = Number(target.last_step_at) || 0;
+    let startedAt;
+    if (!prevTurnEndedAtTail && lastAt > 0 && nowSec - lastAt >= 0 && nowSec - lastAt < 300) {
+      startedAt = lastAt;
+    } else {
+      startedAt = inflightStartMap.get(startKey);
+      if (!startedAt) {
+        if (inflightStartMap.size > 200) {
+          const oldest = inflightStartMap.keys().next().value;
+          if (oldest) inflightStartMap.delete(oldest);
+        }
+        startedAt = nowSec;
+        inflightStartMap.set(startKey, startedAt);
+      }
+    }
+
+    let label;
+    let synthetic;
+    if (isCompacting) {
+      const ckDone = Array.isArray(target.checkpoints)
+        ? target.checkpoints.length
+        : (Number(target.checkpoint_count) || 0);
+      const modePrefix = target.last_step_is_compact_cmd ? '/compact · ' : (isAutoCompact ? 'auto · ' : '');
+      label = `Compacting context… (${modePrefix}Checkpoint #${ckDone + 1})`;
+      target.state = 'compacting';
+      synthetic = {
+        idx: nextIdx,
+        end_idx: nextIdx,
+        kind: 'checkpoint',
+        phase: 'compacting',
+        status: 'compacting',
+        tool: 'checkpoint',
+        label,
+        detail: '',
+        has_usage: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        thinking_tokens: 0,
+        response_tokens: 0,
+        cache_read_tokens: 0,
+        ttft_seconds: null,
+        duration_seconds: null,
+        started_at: startedAt,
+      };
+    } else {
+      label = 'Waiting for first token…';
+      target.state = 'waiting_ttft';
+      synthetic = {
+        idx: nextIdx,
+        end_idx: nextIdx,
+        kind: 'llm',
+        phase: 'waiting_ttft',
+        status: 'waiting_ttft',
+        tool: 'response',
+        label,
+        detail: '',
+        has_usage: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        thinking_tokens: 0,
+        response_tokens: 0,
+        cache_read_tokens: 0,
+        ttft_seconds: null,
+        duration_seconds: null,
+        started_at: startedAt,
+      };
+    }
+
+    target.current_step_idx = nextIdx;
+    target.current_step_started_at = startedAt;
+    target.current_action = label;
+    target.observed_step_count = (Number(target.observed_step_count) || 0) + 1;
+    const maxRecent = isSubagent ? 6 : 24;
+    const steps = Array.isArray(target.recent_steps) ? [...target.recent_steps, synthetic] : [synthetic];
+    target.recent_steps = steps.length > maxRecent ? steps.slice(-maxRecent) : steps;
   } else if (status === 'CASCADE_RUN_STATUS_IDLE') {
+    clearInflightStarts(convId);
     if (term.endsWith('ERROR')) {
       target.state = 'error';
     } else if (isSubagent && target.has_reported) {
       target.state = 'reported';
     } else if (term.endsWith('USER_CANCELED')) {
       target.state = 'canceled';
-    } else if (target.state === 'running' || target.state === 'generating') {
+    } else if (ACTIVE_SUBAGENT_STATES.has(target.state)) {
       target.state = 'idle';
+      target.current_step_started_at = null;
     }
   }
 }

@@ -641,6 +641,66 @@ class ReportTest(unittest.TestCase):
         )
         self.assertEqual(parsed["cfg"]["hiddenSections"], ["system_files"])
 
+    def test_waiting_ttft_and_compacting_states(self):
+        # 1. In-DB PLANNER_RESPONSE before first token arrives -> waiting_ttft
+        self.db.step(USER_INPUT, payload_field=P_USER, payload=user_input("hello"))
+        self.db.step(
+            PLANNER_RESPONSE,
+            metadata=f(1, f(1, 3000)),
+            payload_field=P_PLANNER,
+            payload=b"",
+            status=8,  # GENERATING with empty text and no first_token_at
+        )
+        r_ttft = self.report()
+        self.assertEqual(r_ttft["state"], "waiting_ttft")
+        self.assertEqual(r_ttft["current_action"], "Waiting for first token…")
+        self.assertEqual(r_ttft["current_step_started_at"], 3000.0)
+        self.assertEqual(r_ttft["recent_steps"][-1]["phase"], "waiting_ttft")
+        self.assertEqual(r_ttft["recent_steps"][-1]["started_at"], 3000.0)
+
+        # 2. In-DB CHECKPOINT with status=RUNNING -> compacting
+        ck_db_path = self.home / "ck_inflight.db"
+        ck_db = ConversationDB(ck_db_path)
+        ck_db.step(USER_INPUT, payload_field=P_USER, payload=user_input("<USER_REQUEST>\n/compact \n</USER_REQUEST>"))
+        ck_db.step(
+            CHECKPOINT,
+            metadata=f(1, f(1, 3050)),
+            payload_field=P_CHECKPOINT,
+            payload=f(1, 0),
+            status=2,  # RUNNING
+        )
+        ck_db.close()
+        r_ck = json.loads(subprocess.check_output([sys.executable, str(SCRIPT), "--db", str(ck_db_path), "--json"], text=True))
+        self.assertEqual(r_ck["state"], "compacting")
+        self.assertEqual(r_ck["current_action"], "Compacting context… (Checkpoint #1)")
+        self.assertEqual(r_ck["recent_steps"][-1]["status"], "compacting")
+
+        # 3. Pre-SQLite-flush live synthesis via applyLiveAgentState (/compact vs normal TTFT wait)
+        pre_db_path = self.home / "pre_flush.db"
+        pre_db = ConversationDB(pre_db_path)
+        pre_db.step(USER_INPUT, metadata=f(1, f(1, 3100)), payload_field=P_USER, payload=user_input("<USER_REQUEST>\n/compact \n</USER_REQUEST>"))
+        pre_db.close()
+        r_pre_compact = json.loads(subprocess.check_output([sys.executable, str(SCRIPT), "--db", str(pre_db_path), "--json"], text=True))
+        self.assertTrue(r_pre_compact["last_step_is_compact_cmd"])
+        self.assertFalse(r_pre_compact["has_inflight_step"])
+
+        main_mjs = SCRIPT.parent / "main.mjs"
+        js_code = (
+            f"import {{ applyLiveAgentState }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const c1 = {json.dumps(r_pre_compact)};\n"
+            f"applyLiveAgentState(c1, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 2 }});\n"
+            f"const c2 = {{ ...{json.dumps(r_pre_compact)}, conversation_id: 'ttft-conv', last_step_is_compact_cmd: false, recent_steps: [] }};\n"
+            f"applyLiveAgentState(c2, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 2 }});\n"
+            f"console.log(JSON.stringify({{ c1, c2 }}));\n"
+        )
+        synced = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_code], text=True))
+        self.assertEqual(synced["c1"]["state"], "compacting")
+        self.assertIn("/compact · Checkpoint #1", synced["c1"]["current_action"])
+        self.assertEqual(synced["c1"]["recent_steps"][-1]["status"], "compacting")
+        self.assertEqual(synced["c2"]["state"], "waiting_ttft")
+        self.assertEqual(synced["c2"]["current_action"], "Waiting for first token…")
+        self.assertEqual(synced["c2"]["recent_steps"][-1]["phase"], "waiting_ttft")
+
 
 class FormatTest(unittest.TestCase):
     def test_model_label(self):

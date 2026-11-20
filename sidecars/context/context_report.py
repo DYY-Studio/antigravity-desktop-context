@@ -1235,36 +1235,73 @@ def summarize_step(step: Step, is_subagent: bool = False) -> dict | None:
             "detail": "",
         }
 
-    if step.type == 23:
+    if step.type == 23 or step.payload(STEP_CHECKPOINT) is not None:
         ck = step.payload(STEP_CHECKPOINT)
-        num = (ck.int(1) + 1) if ck is not None else 1
+        has_idx = ck is not None and ck.has(1)
+        num = (ck.int(1) + 1) if has_idx else 1
         intent = (ck.str(4) if ck is not None else "").strip()
+        if step.status in (STATUS_PENDING, STATUS_RUNNING, STATUS_GENERATING, STATUS_WAITING):
+            suffix = f" (Checkpoint #{num})" if has_idx else ""
+            return {
+                "idx": step.pos,
+                "status": "compacting",
+                "phase": "compacting",
+                "tool": "checkpoint",
+                "label": f"Compacting context…{suffix}",
+                "detail": truncate_text(intent, 72),
+            }
         return {
             "idx": step.pos,
             "status": status_name,
+            "phase": "done",
             "tool": "checkpoint",
             "label": f"Compacted context (Checkpoint #{num})",
             "detail": truncate_text(intent, 72),
         }
 
-    if step.type == 15:
+    if step.type == 15 or step.payload(STEP_PLANNER_RESPONSE) is not None:
         pr = step.payload(STEP_PLANNER_RESPONSE)
-        text = (pr.str(1) or pr.str(8) or "").strip() if pr is not None else ""
-        first_line = next((ln.lstrip("# ").strip() for ln in text.splitlines() if ln.strip()), "")
-        if step.status == STATUS_GENERATING:
+        resp_line = _first_clean_line(pr.str(1) if pr is not None else "")
+        think_line = _first_clean_line(pr.str(8) if pr is not None else "")
+        t_create = pb_seconds(step.md.msg(1))
+        t_view = pb_seconds(step.md.msg(6))
+        has_first_token = (t_create > 0.0 and t_view >= t_create) or bool(resp_line or think_line)
+        if step.status in (STATUS_GENERATING, STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING):
+            if not has_first_token:
+                return {
+                    "idx": step.pos,
+                    "status": "waiting_ttft",
+                    "phase": "waiting_ttft",
+                    "tool": "response",
+                    "label": "Waiting for first token…",
+                    "detail": "",
+                }
+            if think_line and not resp_line:
+                return {
+                    "idx": step.pos,
+                    "status": "generating",
+                    "phase": "thinking",
+                    "tool": "response",
+                    "label": f"Thinking: {truncate_text(think_line, 44)}",
+                    "detail": truncate_text(think_line, 80),
+                }
             return {
                 "idx": step.pos,
                 "status": "generating",
+                "phase": "generating",
                 "tool": "response",
                 "label": "Generating response…",
-                "detail": truncate_text(first_line, 72),
+                "detail": truncate_text(resp_line, 72),
             }
+        first_line = resp_line or think_line
         if first_line:
+            prefix = "Thinking" if (think_line and not resp_line) else "Response"
             return {
                 "idx": step.pos,
                 "status": status_name,
+                "phase": "done",
                 "tool": "response",
-                "label": f"Response: {truncate_text(first_line, 44)}",
+                "label": f"{prefix}: {truncate_text(first_line, 44)}",
                 "detail": truncate_text(first_line, 80),
             }
     return None
@@ -1272,6 +1309,38 @@ def summarize_step(step: Step, is_subagent: bool = False) -> dict | None:
 
 MAIN_RECENT_STEPS_MAX = 24
 SUBAGENT_RECENT_STEPS_MAX = 6
+USER_REQ_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
+INFLIGHT_STEP_STATUSES = (STATUS_PENDING, STATUS_RUNNING, STATUS_GENERATING, STATUS_WAITING)
+
+
+def _is_compact_user_input(step: Step) -> bool:
+    if step.type != 14 and step.payload(STEP_USER_INPUT) is None:
+        return False
+    ui = step.payload(STEP_USER_INPUT)
+    if ui is None:
+        return False
+    raw = (ui.str(2) or ui.str(1) or "").strip()
+    if not raw:
+        return False
+    m = USER_REQ_RE.search(raw)
+    body = (m.group(1) if m else raw).strip()
+    return body == "/compact" or body.startswith("/compact ")
+
+
+def _step_start_timestamp(step: Step) -> float:
+    for fn in (1, 6, 7, 8):
+        ts = pb_seconds(step.md.msg(fn))
+        if ts > 0.0:
+            return ts
+    return 0.0
+
+
+def _step_last_timestamp(step: Step) -> float:
+    for fn in (8, 7, 6, 1):
+        ts = pb_seconds(step.md.msg(fn))
+        if ts > 0.0:
+            return ts
+    return 0.0
 
 
 def _extract_step_metrics(step: Step) -> dict:
@@ -1315,6 +1384,7 @@ def _extract_step_metrics(step: Step) -> dict:
         "cache_read_tokens": cache_read,
         "ttft_seconds": ttft,
         "duration_seconds": dur,
+        "started_at": round(t_create, 2) if t_create > 0.0 else None,
     }
 
 
@@ -1326,10 +1396,25 @@ def _finalize_llm_entry(entry: dict) -> dict:
     tools: list[dict] = entry.pop("_tools", [])
     resp_line: str = entry.pop("_resp_line", "")
     think_line: str = entry.pop("_think_line", "")
+    in_flight: bool = entry.pop("_in_flight", False)
 
-    if entry["status"] == "generating" and not tools:
-        entry["label"] = "Generating response…"
-        entry["detail"] = truncate_text(resp_line or think_line, 120)
+    if in_flight and not tools:
+        has_first_token = (entry.get("ttft_seconds") is not None) or bool(resp_line or think_line)
+        if not has_first_token:
+            entry["status"] = "waiting_ttft"
+            entry["phase"] = "waiting_ttft"
+            entry["label"] = "Waiting for first token…"
+            entry["detail"] = ""
+        elif think_line and not resp_line:
+            entry["status"] = "generating"
+            entry["phase"] = "thinking"
+            entry["label"] = f"Thinking: {truncate_text(think_line, 48)}"
+            entry["detail"] = truncate_text(think_line, 120)
+        else:
+            entry["status"] = "generating"
+            entry["phase"] = "generating"
+            entry["label"] = "Generating response…"
+            entry["detail"] = truncate_text(resp_line, 120)
         return entry
 
     if tools:
@@ -1378,6 +1463,7 @@ def aggregate_observed_steps(steps: list[Step], gen: Msg | None = None, is_subag
                     "idx": step.pos,
                     "end_idx": step.pos,
                     "kind": "checkpoint",
+                    "phase": ck_sum.get("phase", "done"),
                     "status": ck_sum["status"],
                     "tool": "checkpoint",
                     "label": ck_sum["label"],
@@ -1396,11 +1482,13 @@ def aggregate_observed_steps(steps: list[Step], gen: Msg | None = None, is_subag
             pr = step.payload(STEP_PLANNER_RESPONSE)
             resp_line = _first_clean_line(pr.str(1) if pr is not None else "")
             think_line = _first_clean_line(pr.str(8) if pr is not None else "")
-            status_name = "generating" if step.status == STATUS_GENERATING else STEP_STATUS_NAMES.get(step.status, "done")
+            in_flight = step.status in INFLIGHT_STEP_STATUSES
+            status_name = "generating" if in_flight else STEP_STATUS_NAMES.get(step.status, "done")
             entry = {
                 "idx": step.pos,
                 "end_idx": step.pos,
                 "kind": "llm",
+                "phase": "done",
                 "status": status_name,
                 "tool": "response",
                 "label": "",
@@ -1408,6 +1496,7 @@ def aggregate_observed_steps(steps: list[Step], gen: Msg | None = None, is_subag
                 "_tools": [],
                 "_resp_line": resp_line,
                 "_think_line": think_line,
+                "_in_flight": in_flight,
                 **_extract_step_metrics(step),
             }
             entries.append(entry)
@@ -1422,17 +1511,19 @@ def aggregate_observed_steps(steps: list[Step], gen: Msg | None = None, is_subag
             active_llm["_tools"].append(tsum)
             active_llm["end_idx"] = step.pos
             t_status = tsum["status"]
-            if t_status in ("running", "pending", "waiting", "generating") and active_llm["status"] == "done":
+            if t_status in ("running", "pending", "waiting", "generating") and active_llm["status"] in ("done", "generating", "waiting_ttft"):
                 active_llm["status"] = "running"
             elif t_status == "error":
                 active_llm["status"] = "error"
             elif t_status == "canceled" and active_llm["status"] == "done":
                 active_llm["status"] = "canceled"
         else:
+            t_start = _step_start_timestamp(step)
             entries.append({
                 "idx": step.pos,
                 "end_idx": step.pos,
                 "kind": "tool",
+                "phase": "running" if step.status in INFLIGHT_STEP_STATUSES else "done",
                 "status": tsum["status"],
                 "tool": tsum["tool"],
                 "label": tsum["label"],
@@ -1445,6 +1536,7 @@ def aggregate_observed_steps(steps: list[Step], gen: Msg | None = None, is_subag
                 "cache_read_tokens": 0,
                 "ttft_seconds": None,
                 "duration_seconds": None,
+                "started_at": round(t_start, 2) if t_start > 0.0 else None,
             })
 
     if last_pr_entry is not None and gen is not None:
@@ -1503,13 +1595,25 @@ def collect_activity_summary(
                 has_reported = True
 
     last_step = steps[-1] if steps else None
+    has_inflight_step = bool(last_step is not None and last_step.status in INFLIGHT_STEP_STATUSES)
+    last_step_is_compact_cmd = bool(last_step is not None and _is_compact_user_input(last_step))
+    last_ts = _step_last_timestamp(last_step) if last_step is not None else 0.0
+    last_step_at = round(last_ts, 2) if last_ts > 0.0 else None
+    cur_start_ts = _step_start_timestamp(last_step) if (has_inflight_step and last_step is not None) else 0.0
+    current_step_started_at = round(cur_start_ts, 2) if cur_start_ts > 0.0 else None
+
     term_reason = TERM_REASON_NAMES.get(term_reason_code, "")
     executor_active = bool(steps and (term_step_idx < 0 or term_step_idx < len(steps) - 1))
+    last_summary = raw_summaries[-1] if (raw_summaries and last_step is not None and raw_summaries[-1]["idx"] == last_step.pos) else None
 
-    if last_step is not None and last_step.status == STATUS_GENERATING:
+    if has_inflight_step and last_summary is not None and last_summary["status"] == "compacting":
+        state = "compacting"
+    elif has_inflight_step and last_summary is not None and last_summary["status"] == "waiting_ttft":
+        state = "waiting_ttft"
+    elif last_step is not None and last_step.status == STATUS_GENERATING:
         state = "generating"
-    elif last_step is not None and last_step.status in (STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING):
-        state = "running"
+    elif has_inflight_step:
+        state = "generating" if (last_summary is not None and last_summary["status"] == "generating") else "running"
     elif last_step is not None and last_step.status in (STATUS_ERROR, STATUS_INVALID):
         state = "error"
     elif last_step is not None and last_step.status in (STATUS_CANCELED, STATUS_INTERRUPTED, STATUS_HALTED):
@@ -1528,7 +1632,10 @@ def collect_activity_summary(
         state = "idle"
 
     current_step_idx = last_step.pos if last_step is not None else -1
-    if state == "generating":
+    if has_inflight_step and last_summary is not None:
+        current_action = last_summary["label"]
+        current_step_idx = last_summary["idx"]
+    elif state == "generating":
         current_action = "Generating response…"
     elif raw_summaries:
         if (
@@ -1551,13 +1658,18 @@ def collect_activity_summary(
     return {
         "state": state,
         "termination_reason": term_reason,
+        "term_step_idx": term_step_idx,
         "has_reported": has_reported,
+        "has_inflight_step": has_inflight_step,
+        "last_step_is_compact_cmd": last_step_is_compact_cmd,
+        "last_step_at": last_step_at,
         "step_count": len(steps),
         "observed_step_count": len(observed),
         "created_at": start_ts,
         "last_active_at": end_ts,
         "duration_seconds": duration,
         "current_step_idx": current_step_idx,
+        "current_step_started_at": current_step_started_at,
         "current_action": current_action,
         "recent_steps": observed[-max_recent:] if max_recent > 0 else [],
     }
@@ -1651,7 +1763,11 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
             "model": "Unknown Model",
             "state": "starting",
             "termination_reason": "",
+            "term_step_idx": -1,
             "has_reported": False,
+            "has_inflight_step": False,
+            "last_step_is_compact_cmd": False,
+            "last_step_at": None,
             "step_count": 0,
             "observed_step_count": 0,
             "created_at": meta["created_at"],
@@ -1668,6 +1784,7 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
             "cache_stats": empty_cache_stats(),
             "output_stats": empty_output_stats(),
             "current_step_idx": -1,
+            "current_step_started_at": meta["created_at"] or None,
             "current_action": "Initializing…",
             "recent_steps": [],
         }
@@ -1709,7 +1826,11 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
         "model": model,
         "state": activity["state"],
         "termination_reason": activity["termination_reason"],
+        "term_step_idx": activity["term_step_idx"],
         "has_reported": activity["has_reported"],
+        "has_inflight_step": activity["has_inflight_step"],
+        "last_step_is_compact_cmd": activity["last_step_is_compact_cmd"],
+        "last_step_at": activity["last_step_at"],
         "step_count": activity["step_count"],
         "observed_step_count": activity["observed_step_count"],
         "created_at": activity["created_at"],
@@ -1726,12 +1847,13 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
         "cache_stats": cache_stats,
         "output_stats": output_stats,
         "current_step_idx": activity["current_step_idx"],
+        "current_step_started_at": activity["current_step_started_at"],
         "current_action": activity["current_action"],
         "recent_steps": activity["recent_steps"],
     }
 
 
-ACTIVE_SUBAGENT_STATES = ("running", "generating", "starting")
+ACTIVE_SUBAGENT_STATES = ("running", "generating", "waiting_ttft", "compacting", "starting")
 
 
 def _subagent_sort_key(item: tuple[int, dict]) -> tuple[int, int, int, int]:
@@ -1909,11 +2031,16 @@ def main():
             "model": model,
             "state": activity["state"],
             "termination_reason": activity["termination_reason"],
+            "term_step_idx": activity["term_step_idx"],
             "has_reported": activity["has_reported"],
+            "has_inflight_step": activity["has_inflight_step"],
+            "last_step_is_compact_cmd": activity["last_step_is_compact_cmd"],
+            "last_step_at": activity["last_step_at"],
             "step_count": activity["step_count"],
             "observed_step_count": activity["observed_step_count"],
             "duration_seconds": activity["duration_seconds"],
             "current_step_idx": activity["current_step_idx"],
+            "current_step_started_at": activity["current_step_started_at"],
             "current_action": activity["current_action"],
             "recent_steps": activity["recent_steps"],
             "heading": stats_heading(st),

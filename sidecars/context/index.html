@@ -265,6 +265,41 @@
     white-space: nowrap;
   }
 
+  .act-current {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--surface);
+    font-size: 12px;
+  }
+  .act-cur-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+  .act-cur-idx {
+    color: var(--dim);
+    font-size: 11px;
+    flex: none;
+  }
+  .act-cur-text {
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .main-steps, .step-list {
+    display: flex;
+    flex-direction: column;
+  }
+  .main-steps { margin-top: 6px; }
+
   details.sub-steps {
     margin-top: 4px;
     font-size: 11.5px;
@@ -280,22 +315,55 @@
     margin-top: 4px;
     padding-left: 8px;
     border-left: 1.5px solid var(--line);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
   }
   .step-item {
     display: flex;
-    align-items: baseline;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4.5px 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+    color: var(--dim);
+  }
+  .step-item:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
+  }
+  .step-top {
+    display: flex;
+    align-items: center;
     justify-content: space-between;
     gap: 6px;
-    color: var(--dim);
+  }
+  .step-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    flex: 1;
   }
   .step-lbl {
     color: var(--fg);
+    font-size: 12px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .step-idx {
+    color: var(--dim);
+    font-size: 11px;
+    flex: none;
+  }
+  .step-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 1px 8px;
+    font-size: 11px;
+    color: var(--dim);
+  }
+  .step-metrics strong {
+    color: var(--fg);
+    font-weight: 500;
   }
 
   .files li { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 3px 0; }
@@ -316,6 +384,7 @@
 <script>
 (() => {
   const POLL_MS = 3000;
+  const MAIN_STEP_DEFAULT_LIMIT = 8;
   const SUBAGENT_DEFAULT_LIMIT = 3;
   const SEGMENT_COLORS = ['var(--c-system)', 'var(--c-user)', 'var(--c-agent)', 'var(--c-tool)', 'var(--c-custom)'];
   const CONVERSATION = { user: 'var(--c-user)', agent: 'var(--c-agent)', tool: 'var(--c-tool)', system_messages: 'var(--c-sysmsg)' };
@@ -337,6 +406,7 @@
   let targetId = params.get('targetId') || '';
   let report = null;
   let lastJson = '';
+  let showAllMainSteps = false;
   let showAllSubagents = false;
   const openStepDetails = new Set();
 
@@ -364,6 +434,7 @@
   function fmtSec(sec) {
     const v = Number(sec || 0);
     if (v <= 0) return '0s';
+    if (v < 1) return `${v.toFixed(2).replace(/0$/, '')}s`;
     if (v < 10) return `${v.toFixed(1).replace(/\.0$/, '')}s`;
     if (v < 60) return `${Math.round(v)}s`;
     const total = Math.round(v);
@@ -486,6 +557,75 @@
     </div>`;
   }
 
+  function fmtStepIdx(st) {
+    const start = Number(st.idx ?? 0) + 1;
+    const end = Number(st.end_idx ?? st.idx ?? 0) + 1;
+    return end > start ? `#${start}–${end}` : `#${start}`;
+  }
+
+  function stepItem(st) {
+    const status = st.status || 'done';
+    const showDot = status === 'running' || status === 'generating' || status === 'error' || status === 'canceled';
+    const dot = showDot ? `<span class="state-dot ${esc(status)}" aria-hidden="true"></span>` : '';
+    const hasMetrics = Boolean(st.has_usage || status === 'generating' || st.ttft_seconds != null || st.duration_seconds != null);
+    let metricsHtml = '';
+    if (hasMetrics) {
+      const ttftText = st.ttft_seconds != null ? fmtSec(st.ttft_seconds) : (status === 'generating' ? '…' : '—');
+      const e2eText = st.duration_seconds != null ? fmtSec(st.duration_seconds) : (status === 'generating' ? '…' : '—');
+      metricsHtml = `<div class="step-metrics num">
+        <span>In <strong>${fmtTok(st.input_tokens || 0)}</strong></span>
+        <span>Out <strong>${fmtTok(st.output_tokens || 0)}</strong></span>
+        <span>Cache <strong>${fmtTok(st.cache_read_tokens || 0)}</strong></span>
+        <span>TTFT <strong>${esc(ttftText)}</strong></span>
+        <span>E2E <strong>${esc(e2eText)}</strong></span>
+      </div>`;
+    }
+    return `<li class="step-item">
+      <div class="step-top">
+        <div class="step-head">${dot}<span class="step-lbl">${esc(st.label)}</span></div>
+        <span class="step-idx num">${esc(fmtStepIdx(st))}</span>
+      </div>
+      ${metricsHtml}
+    </li>`;
+  }
+
+  function activitySection(r) {
+    const steps = Array.isArray(r.recent_steps) ? r.recent_steps : [];
+    const totalRaw = Number(r.step_count || 0);
+    if (!totalRaw && !steps.length) return '';
+    const state = r.state || 'idle';
+    const stateLabel = STATE_LABELS[state] || state;
+    const curAction = r.current_action || 'Idle';
+    const curIdx = Number.isInteger(r.current_step_idx) ? r.current_step_idx : -1;
+    const dur = fmtDur(r.duration_seconds);
+    const metaParts = [];
+    if (r.observed_step_count) metaParts.push(`${r.observed_step_count} turns`);
+    metaParts.push(`${totalRaw} steps`);
+    if (dur) metaParts.push(dur);
+
+    const ordered = [...steps].reverse();
+    const canCollapse = ordered.length > MAIN_STEP_DEFAULT_LIMIT;
+    const visibleSteps = !canCollapse || showAllMainSteps ? ordered : ordered.slice(0, MAIN_STEP_DEFAULT_LIMIT);
+    const hiddenCount = ordered.length - visibleSteps.length;
+    const toggleBtn = canCollapse
+      ? `<button type="button" class="sub-toggle num" data-action="toggle-main-steps">${showAllMainSteps ? 'Show less' : `Show all ${ordered.length} (${hiddenCount} older)`}</button>`
+      : '';
+
+    return `<section>
+      <h2>Activity <span class="hint num">${esc(metaParts.join(' · '))}</span></h2>
+      <div class="act-current">
+        <div class="act-cur-main">
+          <span class="state-dot ${esc(state)}" aria-hidden="true"></span>
+          ${curIdx >= 0 ? `<span class="act-cur-idx num">#${curIdx + 1}</span>` : ''}
+          <span class="act-cur-text">${esc(curAction)}</span>
+        </div>
+        <span class="state-pill ${esc(state)}">${esc(stateLabel)}</span>
+      </div>
+      ${visibleSteps.length ? `<ul class="main-steps">${visibleSteps.map((st) => stepItem(st)).join('')}</ul>` : ''}
+      ${toggleBtn}
+    </section>`;
+  }
+
   function subagentCard(s) {
     const id = s.conversation_id;
     const role = s.role || s.type_name || id.slice(0, 8);
@@ -516,16 +656,13 @@
       <span>Avg: <strong>${os.avg_tps.toFixed(1)}</strong> (${fmtTok(os.total_output_tokens)})</span>
     </div>` : '';
 
-    const steps = Array.isArray(s.recent_steps) ? s.recent_steps : [];
+    const steps = Array.isArray(s.recent_steps) ? [...s.recent_steps].reverse() : [];
     const isOpen = openStepDetails.has(id) ? ' open' : '';
     const stepsHtml = steps.length ? `
       <details class="sub-steps" data-sub-id="${esc(id)}"${isOpen}>
         <summary>Recent steps (${steps.length})</summary>
         <ul class="step-list">
-          ${steps.map((st) => `<li class="step-item" title="${esc(st.detail || st.label)}">
-            <span class="step-lbl">${esc(st.label)}</span>
-            <span class="num">#${st.idx + 1}</span>
-          </li>`).join('')}
+          ${steps.map((st) => stepItem(st)).join('')}
         </ul>
       </details>` : '';
 
@@ -631,6 +768,7 @@
       ${hookLine(r)}
       ${grid(r)}
       ${categories(r)}
+      ${activitySection(r)}
       ${subagentsSection(r)}
       ${checkpoints(r)}
       ${files('Knowledge files', '/rules', r.knowledge_files)}
@@ -654,6 +792,11 @@
       if (mode) updateHookConfig({ agentAlert: mode });
       return;
     }
+    if (action === 'toggle-main-steps') {
+      showAllMainSteps = !showAllMainSteps;
+      if (report) render(report);
+      return;
+    }
     if (action === 'toggle-subagents') {
       showAllSubagents = !showAllSubagents;
       if (report) render(report);
@@ -661,6 +804,7 @@
     }
     if (action === 'inspect') {
       targetId = id === conversationId ? '' : id;
+      showAllMainSteps = false;
       showAllSubagents = false;
       lastJson = '';
       refresh();

@@ -197,7 +197,7 @@
     border-radius: 7px;
     padding: 8px 10px;
     background: var(--surface);
-    container-type: inline-size;
+    container: step-box / inline-size;
   }
   .sub-head {
     display: flex;
@@ -231,6 +231,8 @@
 
   .state-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--dim); }
   .state-dot.running, .state-dot.generating, .state-dot.starting { background: var(--c-agent); }
+  .state-dot.waiting_ttft { background: var(--c-warn); }
+  .state-dot.compacting { background: var(--c-custom); }
   .state-dot.reported { background: var(--c-ok); }
   .state-dot.canceled { background: var(--c-warn); }
   .state-dot.error { background: var(--c-err); }
@@ -249,6 +251,14 @@
   .state-pill.running, .state-pill.generating, .state-pill.starting {
     color: var(--c-agent);
     border-color: color-mix(in srgb, var(--c-agent) 45%, transparent);
+  }
+  .state-pill.waiting_ttft {
+    color: var(--c-warn);
+    border-color: color-mix(in srgb, var(--c-warn) 45%, transparent);
+  }
+  .state-pill.compacting {
+    color: var(--c-custom);
+    border-color: color-mix(in srgb, var(--c-custom) 45%, transparent);
   }
   .state-pill.reported {
     color: var(--c-ok);
@@ -321,7 +331,7 @@
     border-radius: 7px;
     background: var(--surface);
     overflow: hidden;
-    container-type: inline-size;
+    container: step-box / inline-size;
   }
   .act-banner {
     display: flex;
@@ -336,6 +346,12 @@
   .act-banner.is-active {
     background: color-mix(in srgb, var(--c-agent) 7%, transparent);
   }
+  .act-banner.is-waiting {
+    background: color-mix(in srgb, var(--c-warn) 7%, transparent);
+  }
+  .act-banner.is-compacting {
+    background: color-mix(in srgb, var(--c-custom) 8%, transparent);
+  }
   .act-cur-main {
     display: flex;
     align-items: center;
@@ -347,6 +363,10 @@
     color: var(--dim);
     font-size: 11px;
     flex: none;
+  }
+  .act-cur-elapsed {
+    color: var(--fg);
+    font-weight: 500;
   }
   .act-cur-text {
     color: var(--fg);
@@ -445,23 +465,22 @@
   }
   .step-metrics {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.32fr) minmax(0, 1.12fr) minmax(0, .96fr);
-    gap: 2px 4px;
+    grid-template-columns: 48px 47px 72px minmax(62px, max-content) minmax(52px, max-content);
+    justify-content: start;
+    gap: 2px 2.5px;
     font-size: 10.5px;
     color: var(--dim);
   }
   .m-cell {
     white-space: nowrap;
-    overflow: hidden;
+    overflow: clip;
     text-overflow: ellipsis;
   }
-  .m-cell.m-end { text-align: right; }
-  .m-k { margin-right: 3px; opacity: .82; }
+  .m-k { margin-right: 2.5px; opacity: .82; }
   .m-cell strong { color: var(--fg); font-weight: 500; }
   .m-cell.is-zero strong { color: var(--dim); font-weight: 400; }
-  @container (max-width: 265px) {
-    .step-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    .m-cell.m-end { text-align: left; }
+  @container step-box (inline-size <= 306px) {
+    .step-metrics { grid-template-columns: 74px 74px 74px; }
   }
 
   .files li { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 3px 0; }
@@ -481,7 +500,9 @@
 
 <script>
 (() => {
-  const POLL_MS = 3000;
+  const IDLE_POLL_MS = 3000;
+  const ACTIVE_POLL_MS = 1000;
+  const LIVE_TICK_MS = 250;
   const MAIN_STEP_DEFAULT_LIMIT = 8;
   const SUBAGENT_DEFAULT_LIMIT = 3;
   const DEFAULT_SECTIONS = ['grid', 'token_usage', 'activity', 'subagents', 'checkpoints', 'context_files', 'system_files'];
@@ -499,6 +520,8 @@
   const SYSTEM = new Set(['system_prompt', 'system_tools', 'system_overhead']);
   const STATE_LABELS = {
     starting: 'Starting',
+    waiting_ttft: 'Waiting TTFT',
+    compacting: 'Compacting',
     running: 'Running',
     generating: 'Generating',
     reported: 'Reported',
@@ -506,6 +529,7 @@
     canceled: 'Canceled',
     error: 'Error',
   };
+  const ACTIVE_STATES = new Set(['starting', 'waiting_ttft', 'compacting', 'running', 'generating']);
   const params = new URLSearchParams(location.search);
   const conversationId = (window.sidecar && window.sidecar.conversationId) || params.get('conversationId') || '';
   const doFetch = (window.sidecar && window.sidecar.fetch) || fetch;
@@ -556,6 +580,13 @@
     const h = Math.floor(total / 3600);
     const m = Math.floor((total % 3600) / 60);
     return m ? `${h}h${m}m` : `${h}h`;
+  }
+
+  function fmtLiveElapsed(startedAtSec) {
+    const start = Number(startedAtSec || 0);
+    if (start <= 0) return '…';
+    const elapsed = Math.max(0, Date.now() / 1000 - start);
+    return `${fmtSec(elapsed)}…`;
   }
 
   // The CLI's cell allocation: at least one cell per non-empty segment, scaled down on overflow.
@@ -676,11 +707,18 @@
   function classifyStep(st) {
     const raw = String(st.label || '');
     const status = st.status || 'done';
-    if (status === 'generating' && raw === 'Generating response…') {
-      return { tag: 'GEN', cls: 'tag-agent', text: raw };
+    const phase = st.phase || '';
+    if (status === 'waiting_ttft' || phase === 'waiting_ttft') {
+      return { tag: 'TTFT', cls: 'tag-tool', text: raw || 'Waiting for first token…' };
     }
-    if (st.kind === 'checkpoint' || st.tool === 'checkpoint') {
+    if (st.kind === 'checkpoint' || st.tool === 'checkpoint' || status === 'compacting' || phase === 'compacting') {
       return { tag: 'COMPACT', cls: 'tag-custom', text: raw.replace(/^Compacted context\s*/i, '') || raw };
+    }
+    if (status === 'generating') {
+      if (phase === 'thinking' || /^Thinking:\s*/.test(raw)) {
+        return { tag: 'THINK', cls: 'tag-agent', text: raw.replace(/^Thinking:\s*/, '') };
+      }
+      return { tag: 'GEN', cls: 'tag-agent', text: raw };
     }
     if (raw.includes(' · ')) {
       return { tag: 'TOOLS', cls: 'tag-tool', text: raw };
@@ -708,21 +746,40 @@
 
   function stepItem(st) {
     const status = st.status || 'done';
-    const showDot = status === 'running' || status === 'generating' || status === 'error' || status === 'canceled';
+    const showDot = ACTIVE_STATES.has(status) || status === 'error' || status === 'canceled';
     const dot = showDot ? `<span class="state-dot ${esc(status)}" aria-hidden="true"></span>` : '';
     const { tag, cls, text } = classifyStep(st);
-    const hasMetrics = Boolean(st.has_usage || status === 'generating' || st.ttft_seconds != null || st.duration_seconds != null);
+    const isLiveStep = status === 'waiting_ttft' || status === 'generating' || status === 'compacting';
+    const hasMetrics = Boolean(st.has_usage || isLiveStep || st.ttft_seconds != null || st.duration_seconds != null);
     let metricsHtml = '';
     if (hasMetrics) {
-      const ttftText = st.ttft_seconds != null ? fmtSec(st.ttft_seconds) : (status === 'generating' ? '…' : '—');
-      const e2eText = st.duration_seconds != null ? fmtSec(st.duration_seconds) : (status === 'generating' ? '…' : '—');
+      const startedAt = Number(st.started_at) > 0 ? Number(st.started_at) : 0;
       const cacheVal = Number(st.cache_read_tokens || 0);
+      const inText = st.has_usage ? fmtTok(st.input_tokens || 0) : (isLiveStep ? '—' : '0');
+      const outText = st.has_usage ? fmtTok(st.output_tokens || 0) : (status === 'generating' ? '…' : (isLiveStep ? '—' : '0'));
+      const cacheText = st.has_usage ? fmtTok(cacheVal) : (isLiveStep ? '—' : '0');
+      let ttftValHtml;
+      if (st.ttft_seconds != null) {
+        ttftValHtml = `<strong>${esc(fmtSec(st.ttft_seconds))}</strong>`;
+      } else if ((status === 'waiting_ttft' || status === 'compacting') && startedAt > 0) {
+        ttftValHtml = `<strong data-live-since="${startedAt}">${esc(fmtLiveElapsed(startedAt))}</strong>`;
+      } else {
+        ttftValHtml = `<strong>${isLiveStep ? '…' : '—'}</strong>`;
+      }
+      let e2eValHtml;
+      if (st.duration_seconds != null) {
+        e2eValHtml = `<strong>${esc(fmtSec(st.duration_seconds))}</strong>`;
+      } else if (isLiveStep && startedAt > 0) {
+        e2eValHtml = `<strong data-live-since="${startedAt}">${esc(fmtLiveElapsed(startedAt))}</strong>`;
+      } else {
+        e2eValHtml = `<strong>${isLiveStep ? '…' : '—'}</strong>`;
+      }
       metricsHtml = `<div class="step-metrics num">
-        <span class="m-cell"><span class="m-k">In</span><strong>${fmtTok(st.input_tokens || 0)}</strong></span>
-        <span class="m-cell"><span class="m-k">Out</span><strong>${fmtTok(st.output_tokens || 0)}</strong></span>
-        <span class="m-cell${cacheVal > 0 ? '' : ' is-zero'}"><span class="m-k">Cache</span><strong>${fmtTok(cacheVal)}</strong></span>
-        <span class="m-cell"><span class="m-k">TTFT</span><strong>${esc(ttftText)}</strong></span>
-        <span class="m-cell m-end"><span class="m-k">E2E</span><strong>${esc(e2eText)}</strong></span>
+        <span class="m-cell${st.has_usage && st.input_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">In</span><strong>${esc(inText)}</strong></span>
+        <span class="m-cell${st.has_usage && st.output_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">Out</span><strong>${esc(outText)}</strong></span>
+        <span class="m-cell${st.has_usage && cacheVal > 0 ? '' : ' is-zero'}"><span class="m-k">Cache</span><strong>${esc(cacheText)}</strong></span>
+        <span class="m-cell"><span class="m-k">TTFT</span>${ttftValHtml}</span>
+        <span class="m-cell"><span class="m-k">E2E</span>${e2eValHtml}</span>
       </div>`;
     }
     return `<li class="step-item">
@@ -740,9 +797,10 @@
     if (!totalRaw && !steps.length) return '';
     const state = r.state || 'idle';
     const stateLabel = STATE_LABELS[state] || state;
-    const isActive = state === 'running' || state === 'generating' || state === 'starting';
+    const isActive = ACTIVE_STATES.has(state);
     const curAction = r.current_action || 'Idle';
     const curIdx = Number.isInteger(r.current_step_idx) ? r.current_step_idx : -1;
+    const curStarted = isActive && Number(r.current_step_started_at) > 0 ? Number(r.current_step_started_at) : 0;
     const dur = fmtDur(r.duration_seconds);
     const metaParts = [];
     if (r.observed_step_count) metaParts.push(`${r.observed_step_count} turns`);
@@ -759,17 +817,23 @@
     const bannerText = isActive
       ? curAction
       : (curAction === 'Idle' ? 'Waiting for next prompt' : `Latest · ${curAction}`);
+    const bannerTone = state === 'waiting_ttft'
+      ? ' is-waiting'
+      : (state === 'compacting' ? ' is-compacting' : (isActive ? ' is-active' : ''));
+    const rightMeta = [];
+    if (curStarted > 0) rightMeta.push(`<span class="act-cur-elapsed" data-live-since="${curStarted}">${esc(fmtLiveElapsed(curStarted))}</span>`);
+    if (curIdx >= 0) rightMeta.push(`#${curIdx + 1}`);
 
     return `<section>
       <h2>Activity <span class="hint num">${esc(metaParts.join(' · '))}</span></h2>
       <div class="act-card">
-        <div class="act-banner${isActive ? ' is-active' : ''}${visibleSteps.length ? '' : ' is-empty'}">
+        <div class="act-banner${bannerTone}${visibleSteps.length ? '' : ' is-empty'}">
           <div class="act-cur-main">
             <span class="state-dot ${esc(state)}" aria-hidden="true"></span>
             <span class="state-pill ${esc(state)}">${esc(stateLabel)}</span>
             <span class="act-cur-text">${esc(bannerText)}</span>
           </div>
-          ${curIdx >= 0 ? `<span class="act-cur-idx num">#${curIdx + 1}</span>` : ''}
+          ${rightMeta.length ? `<span class="act-cur-idx num">${rightMeta.join(' · ')}</span>` : ''}
         </div>
         ${visibleSteps.length ? `<ul class="act-steps">${visibleSteps.map((st) => stepItem(st)).join('')}</ul>` : ''}
         ${toggleBtn}
@@ -838,6 +902,7 @@
       <div class="sub-activity">
         <span class="sub-act-text" title="${esc(s.current_action)}">${esc(s.current_action || 'Idle')}</span>
         <div class="sub-actions">
+          ${ACTIVE_STATES.has(state) && Number(s.current_step_started_at) > 0 ? `<span class="act-cur-idx num" data-live-since="${Number(s.current_step_started_at)}">${esc(fmtLiveElapsed(s.current_step_started_at))}</span>` : ''}
           <button type="button" class="btn-xs" data-action="inspect" data-id="${esc(id)}" title="Inspect this subagent's context breakdown">Context</button>
           <button type="button" class="btn-xs" data-action="open-chat" data-id="${esc(id)}" title="Switch to this subagent conversation in the main window">Open ↗</button>
         </div>
@@ -849,7 +914,7 @@
   function subagentsSection(r) {
     const list = Array.isArray(r.subagents) ? r.subagents : [];
     if (!list.length) return '';
-    const activeCount = list.filter((s) => s.state === 'running' || s.state === 'generating' || s.state === 'starting').length;
+    const activeCount = list.filter((s) => ACTIVE_STATES.has(s.state)).length;
     const reportedCount = list.filter((s) => s.state === 'reported').length;
     const totalUsed = list.reduce((sum, s) => sum + (s.used_tokens || 0), 0);
     const summaryParts = [];
@@ -1188,8 +1253,38 @@
     } catch { /* next poll will resync */ }
   }
 
-  async function refresh() {
+  let pollTimer = null;
+  let refreshing = false;
+
+  function isReportActive(r) {
+    if (!r) return false;
+    if (ACTIVE_STATES.has(r.state)) return true;
+    return Array.isArray(r.subagents) && r.subagents.some((s) => ACTIVE_STATES.has(s.state));
+  }
+
+  function scheduleNextPoll() {
+    if (pollTimer) clearTimeout(pollTimer);
     if (document.hidden) return;
+    const delay = isReportActive(report) ? ACTIVE_POLL_MS : IDLE_POLL_MS;
+    pollTimer = setTimeout(refresh, delay);
+  }
+
+  function tickLiveTimers() {
+    if (document.hidden) return;
+    const nodes = main.querySelectorAll('[data-live-since]');
+    if (!nodes.length) return;
+    for (const el of nodes) {
+      const since = Number(el.dataset.liveSince);
+      if (since > 0) {
+        const next = fmtLiveElapsed(since);
+        if (el.textContent !== next) el.textContent = next;
+      }
+    }
+  }
+
+  async function refresh() {
+    if (document.hidden || refreshing) return;
+    refreshing = true;
     try {
       const qs = new URLSearchParams({ conversationId, workspace });
       if (targetId) qs.set('targetId', targetId);
@@ -1206,10 +1301,21 @@
     } catch {
       const dot = document.querySelector('.live');
       if (dot) dot.classList.remove('on');
+    } finally {
+      refreshing = false;
+      scheduleNextPoll();
     }
   }
 
-  document.addEventListener('visibilitychange', refresh);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      tickLiveTimers();
+      refresh();
+    } else if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+  });
 
   async function start() {
     if (window.sidecar && window.sidecar.getWorkspaceUris) {
@@ -1220,7 +1326,7 @@
       });
     }
     refresh();
-    setInterval(refresh, POLL_MS);
+    setInterval(tickLiveTimers, LIVE_TICK_MS);
   }
   start();
 })();

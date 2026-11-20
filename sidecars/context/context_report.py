@@ -1365,6 +1365,7 @@ def _extract_step_metrics(step: Step) -> dict:
     t_create = pb_seconds(step.md.msg(1))
     t_view = pb_seconds(step.md.msg(6))
     t_end = pb_seconds(step.md.msg(7)) or pb_seconds(step.md.msg(8))
+    t_start = t_create if t_create > 0.0 else _step_start_timestamp(step)
     ttft: float | None = None
     dur: float | None = None
     if t_create > 0.0 and t_end > t_create:
@@ -1384,7 +1385,7 @@ def _extract_step_metrics(step: Step) -> dict:
         "cache_read_tokens": cache_read,
         "ttft_seconds": ttft,
         "duration_seconds": dur,
-        "started_at": round(t_create, 2) if t_create > 0.0 else None,
+        "started_at": round(t_start, 2) if t_start > 0.0 else None,
     }
 
 

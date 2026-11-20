@@ -197,7 +197,6 @@
     border-radius: 7px;
     padding: 8px 10px;
     background: var(--surface);
-    container: step-box / inline-size;
   }
   .sub-head {
     display: flex;
@@ -331,7 +330,6 @@
     border-radius: 7px;
     background: var(--surface);
     overflow: hidden;
-    container: step-box / inline-size;
   }
   .act-banner {
     display: flex;
@@ -413,6 +411,7 @@
     padding: 5.5px 0;
     border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
     color: var(--dim);
+    container: step-box / inline-size;
   }
   .step-item:last-child {
     border-bottom: none;
@@ -463,24 +462,41 @@
     font-size: 11px;
     flex: none;
   }
-  .step-metrics {
-    display: grid;
-    grid-template-columns: 48px 47px 72px minmax(62px, max-content) minmax(52px, max-content);
-    justify-content: start;
-    gap: 2px 2.5px;
+  .step-sub {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 2px 4px;
     font-size: 10.5px;
     color: var(--dim);
+  }
+  .step-metrics {
+    display: grid;
+    grid-template-columns: 45px 44px 72px minmax(55px, max-content) minmax(47px, max-content);
+    justify-content: start;
+    gap: 2px 2px;
+  }
+  .step-time {
+    margin-left: auto;
+    flex: none;
+    white-space: nowrap;
+    color: var(--dim);
+    opacity: .88;
   }
   .m-cell {
     white-space: nowrap;
     overflow: clip;
     text-overflow: ellipsis;
   }
-  .m-k { margin-right: 2.5px; opacity: .82; }
+  .m-k { margin-right: 2px; opacity: .82; }
   .m-cell strong { color: var(--fg); font-weight: 500; }
   .m-cell.is-zero strong { color: var(--dim); font-weight: 400; }
-  @container step-box (inline-size <= 306px) {
-    .step-metrics { grid-template-columns: 74px 74px 74px; }
+  @container step-box (inline-size <= 322px) {
+    .step-time .t-sec { display: none; }
+  }
+  @container step-box (inline-size <= 304px) {
+    .step-metrics { grid-template-columns: 78px 78px 78px; }
   }
 
   .files li { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 3px 0; }
@@ -587,6 +603,19 @@
     if (start <= 0) return '…';
     const elapsed = Math.max(0, Date.now() / 1000 - start);
     return `${fmtSec(elapsed)}…`;
+  }
+
+  function fmtStepClock(startedAtSec) {
+    const ts = Number(startedAtSec || 0);
+    if (!(ts > 0)) return null;
+    const d = new Date(ts * 1000);
+    if (Number.isNaN(d.getTime())) return null;
+    const pad = (n) => String(n).padStart(2, '0');
+    return {
+      iso: d.toISOString(),
+      hm: `${pad(d.getHours())}:${pad(d.getMinutes())}`,
+      ss: `:${pad(d.getSeconds())}`,
+    };
   }
 
   // The CLI's cell allocation: at least one cell per non-empty segment, scaled down on overflow.
@@ -751,9 +780,13 @@
     const { tag, cls, text } = classifyStep(st);
     const isLiveStep = status === 'waiting_ttft' || status === 'generating' || status === 'compacting';
     const hasMetrics = Boolean(st.has_usage || isLiveStep || st.ttft_seconds != null || st.duration_seconds != null);
-    let metricsHtml = '';
+    const startedAt = Number(st.started_at) > 0 ? Number(st.started_at) : 0;
+    const clk = fmtStepClock(startedAt);
+    const timeHtml = clk
+      ? `<time class="step-time" datetime="${esc(clk.iso)}">${esc(clk.hm)}<span class="t-sec">${esc(clk.ss)}</span></time>`
+      : '';
+    let subRowHtml = '';
     if (hasMetrics) {
-      const startedAt = Number(st.started_at) > 0 ? Number(st.started_at) : 0;
       const cacheVal = Number(st.cache_read_tokens || 0);
       const inText = st.has_usage ? fmtTok(st.input_tokens || 0) : (isLiveStep ? '—' : '0');
       const outText = st.has_usage ? fmtTok(st.output_tokens || 0) : (status === 'generating' ? '…' : (isLiveStep ? '—' : '0'));
@@ -774,20 +807,24 @@
       } else {
         e2eValHtml = `<strong>${isLiveStep ? '…' : '—'}</strong>`;
       }
-      metricsHtml = `<div class="step-metrics num">
-        <span class="m-cell${st.has_usage && st.input_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">In</span><strong>${esc(inText)}</strong></span>
-        <span class="m-cell${st.has_usage && st.output_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">Out</span><strong>${esc(outText)}</strong></span>
-        <span class="m-cell${st.has_usage && cacheVal > 0 ? '' : ' is-zero'}"><span class="m-k">Cache</span><strong>${esc(cacheText)}</strong></span>
-        <span class="m-cell"><span class="m-k">TTFT</span>${ttftValHtml}</span>
-        <span class="m-cell"><span class="m-k">E2E</span>${e2eValHtml}</span>
+      subRowHtml = `<div class="step-sub num">
+        <div class="step-metrics">
+          <span class="m-cell${st.has_usage && st.input_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">In</span><strong>${esc(inText)}</strong></span>
+          <span class="m-cell${st.has_usage && st.output_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">Out</span><strong>${esc(outText)}</strong></span>
+          <span class="m-cell${st.has_usage && cacheVal > 0 ? '' : ' is-zero'}"><span class="m-k">Cache</span><strong>${esc(cacheText)}</strong></span>
+          <span class="m-cell"><span class="m-k">TTFT</span>${ttftValHtml}</span>
+          <span class="m-cell"><span class="m-k">E2E</span>${e2eValHtml}</span>
+        </div>${timeHtml}
       </div>`;
+    } else if (st.kind === 'checkpoint' && timeHtml) {
+      subRowHtml = `<div class="step-sub num">${timeHtml}</div>`;
     }
     return `<li class="step-item">
       <div class="step-top">
         <div class="step-head"><span class="step-tag ${cls}">${esc(tag)}</span><span class="step-lbl">${esc(text)}</span></div>
         <span class="step-idx num">${dot}${esc(fmtStepIdx(st))}</span>
       </div>
-      ${metricsHtml}
+      ${subRowHtml}
     </li>`;
   }
 

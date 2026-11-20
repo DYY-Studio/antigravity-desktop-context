@@ -69,8 +69,11 @@
   .nav-role { font-weight: 600; }
 
   /* header */
-  .top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
-  .model { font-size: 12px; color: var(--dim); display: flex; align-items: center; gap: 6px; }
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .top-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+  .top-actions button { font-size: 11.5px; padding: 2.5px 7px; }
+  .model { font-size: 12px; color: var(--dim); display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .live { width: 6px; height: 6px; border-radius: 50%; background: var(--empty); flex: none; }
   .live.on { background: var(--c-ok); }
   .usage { margin: 2px 0 6px; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
@@ -119,8 +122,54 @@
     font: inherit; font-size: 12px; color: var(--dim); cursor: pointer; white-space: nowrap;
     background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px;
   }
-  button:hover { color: var(--fg); border-color: var(--dim); }
+  button:hover:not(:disabled) { color: var(--fg); border-color: var(--dim); }
+  button:disabled { opacity: .38; cursor: default; }
+  button.btn-active {
+    color: var(--c-agent);
+    border-color: color-mix(in srgb, var(--c-agent) 55%, transparent);
+    background: color-mix(in srgb, var(--c-agent) 10%, transparent);
+  }
   .btn-xs { font-size: 11px; padding: 2px 6px; border-radius: 5px; }
+  .icon-btn { font-size: 11px; line-height: 1; padding: 2px 5px; border-radius: 4px; }
+
+  /* layout customization panel */
+  .layout-card {
+    margin: 8px 0 6px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--surface);
+    overflow: hidden;
+  }
+  .layout-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-bottom: 1px solid var(--line);
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: .05em;
+    color: var(--dim);
+  }
+  .layout-list { padding: 3px 6px; }
+  .layout-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 3.5px 4px;
+    border-radius: 4px;
+    border-top: 1.5px solid transparent;
+  }
+  .layout-row.drag-over { border-top-color: var(--c-agent); }
+  .layout-row.is-hidden .layout-chk span { color: var(--dim); text-decoration: line-through; }
+  .layout-left { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+  .drag-grip { color: var(--dim); font-size: 11px; cursor: grab; user-select: none; opacity: .7; }
+  .layout-chk { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; user-select: none; min-width: 0; flex: 1; }
+  .layout-chk input { margin: 0; accent-color: var(--c-agent); cursor: pointer; }
+  .layout-btns { display: flex; align-items: center; gap: 3px; flex: none; }
 
   /* grid: each dot is 1% of the context window */
   .grid { display: grid; grid-template-columns: repeat(20, 1fr); gap: 4px; max-width: 320px; margin-bottom: 4px; }
@@ -148,6 +197,7 @@
     border-radius: 7px;
     padding: 8px 10px;
     background: var(--surface);
+    container-type: inline-size;
   }
   .sub-head {
     display: flex;
@@ -265,16 +315,26 @@
     white-space: nowrap;
   }
 
-  .act-current {
+  /* activity & shared step telemetry */
+  .act-card {
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--surface);
+    overflow: hidden;
+    container-type: inline-size;
+  }
+  .act-banner {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 9px;
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    background: var(--surface);
-    font-size: 12px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--line);
+    font-size: 11.5px;
+  }
+  .act-banner.is-empty { border-bottom: none; }
+  .act-banner.is-active {
+    background: color-mix(in srgb, var(--c-agent) 7%, transparent);
   }
   .act-cur-main {
     display: flex;
@@ -289,16 +349,26 @@
     flex: none;
   }
   .act-cur-text {
+    color: var(--fg);
     font-weight: 500;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .main-steps, .step-list {
+  .act-steps, .step-list {
     display: flex;
     flex-direction: column;
   }
-  .main-steps { margin-top: 6px; }
+  .act-steps { padding: 1px 10px 3px; }
+  .act-more {
+    width: 100%;
+    border: none;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+    padding: 5px 8px;
+    font-size: 11px;
+    text-align: center;
+  }
 
   details.sub-steps {
     margin-top: 4px;
@@ -319,14 +389,13 @@
   .step-item {
     display: flex;
     flex-direction: column;
-    gap: 2px;
-    padding: 4.5px 0;
+    gap: 3px;
+    padding: 5.5px 0;
     border-bottom: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
     color: var(--dim);
   }
   .step-item:last-child {
     border-bottom: none;
-    padding-bottom: 0;
   }
   .step-top {
     display: flex;
@@ -341,6 +410,24 @@
     min-width: 0;
     flex: 1;
   }
+  .step-tag {
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 1.35;
+    letter-spacing: .03em;
+    padding: 0 4px;
+    min-width: 38px;
+    text-align: center;
+    border-radius: 3px;
+    border: 1px solid var(--line);
+    color: var(--dim);
+    flex: none;
+  }
+  .step-tag.tag-tool { color: var(--c-tool); border-color: color-mix(in srgb, var(--c-tool) 42%, transparent); }
+  .step-tag.tag-ok { color: var(--c-ok); border-color: color-mix(in srgb, var(--c-ok) 42%, transparent); }
+  .step-tag.tag-agent { color: var(--c-agent); border-color: color-mix(in srgb, var(--c-agent) 45%, transparent); }
+  .step-tag.tag-custom { color: var(--c-custom); border-color: color-mix(in srgb, var(--c-custom) 42%, transparent); }
+  .step-tag.tag-user { color: var(--c-user); border-color: color-mix(in srgb, var(--c-user) 40%, transparent); }
   .step-lbl {
     color: var(--fg);
     font-size: 12px;
@@ -349,21 +436,32 @@
     white-space: nowrap;
   }
   .step-idx {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     color: var(--dim);
     font-size: 11px;
     flex: none;
   }
   .step-metrics {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 1px 8px;
-    font-size: 11px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.32fr) minmax(0, 1.12fr) minmax(0, .96fr);
+    gap: 2px 4px;
+    font-size: 10.5px;
     color: var(--dim);
   }
-  .step-metrics strong {
-    color: var(--fg);
-    font-weight: 500;
+  .m-cell {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .m-cell.m-end { text-align: right; }
+  .m-k { margin-right: 3px; opacity: .82; }
+  .m-cell strong { color: var(--fg); font-weight: 500; }
+  .m-cell.is-zero strong { color: var(--dim); font-weight: 400; }
+  @container (max-width: 265px) {
+    .step-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .m-cell.m-end { text-align: left; }
   }
 
   .files li { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 3px 0; }
@@ -386,6 +484,16 @@
   const POLL_MS = 3000;
   const MAIN_STEP_DEFAULT_LIMIT = 8;
   const SUBAGENT_DEFAULT_LIMIT = 3;
+  const DEFAULT_SECTIONS = ['grid', 'token_usage', 'activity', 'subagents', 'checkpoints', 'context_files', 'system_files'];
+  const SECTION_LABELS = {
+    grid: 'Usage grid',
+    token_usage: 'Token usage',
+    activity: 'Activity',
+    subagents: 'Subagents',
+    checkpoints: 'Checkpoints',
+    context_files: 'Context files',
+    system_files: 'System files',
+  };
   const SEGMENT_COLORS = ['var(--c-system)', 'var(--c-user)', 'var(--c-agent)', 'var(--c-tool)', 'var(--c-custom)'];
   const CONVERSATION = { user: 'var(--c-user)', agent: 'var(--c-agent)', tool: 'var(--c-tool)', system_messages: 'var(--c-sysmsg)' };
   const SYSTEM = new Set(['system_prompt', 'system_tools', 'system_overhead']);
@@ -406,6 +514,8 @@
   let targetId = params.get('targetId') || '';
   let report = null;
   let lastJson = '';
+  let layoutOpen = false;
+  let dragSectionId = '';
   let showAllMainSteps = false;
   let showAllSubagents = false;
   const openStepDetails = new Set();
@@ -563,27 +673,62 @@
     return end > start ? `#${start}–${end}` : `#${start}`;
   }
 
+  function classifyStep(st) {
+    const raw = String(st.label || '');
+    const status = st.status || 'done';
+    if (status === 'generating' && raw === 'Generating response…') {
+      return { tag: 'GEN', cls: 'tag-agent', text: raw };
+    }
+    if (st.kind === 'checkpoint' || st.tool === 'checkpoint') {
+      return { tag: 'COMPACT', cls: 'tag-custom', text: raw.replace(/^Compacted context\s*/i, '') || raw };
+    }
+    if (raw.includes(' · ')) {
+      return { tag: 'TOOLS', cls: 'tag-tool', text: raw };
+    }
+    const tool = st.tool || '';
+    if (tool === 'run_command') return { tag: 'EXEC', cls: 'tag-tool', text: raw.replace(/^Run:\s*/, '') };
+    if (tool === 'write_file') return { tag: 'WRITE', cls: 'tag-ok', text: raw.replace(/^Write\s+/, '') };
+    if (tool === 'edit_file' || tool === 'replace_file_content' || tool === 'multi_replace_file_content' || tool === 'code_action') {
+      return { tag: 'EDIT', cls: 'tag-ok', text: raw.replace(/^Edit\s+/, '') };
+    }
+    if (tool === 'read_file' || tool === 'view_file') return { tag: 'READ', cls: 'tag-dim', text: raw.replace(/^Read\s+/, '') };
+    if (tool === 'grep_search' || tool === 'find_by_name' || tool === 'search' || tool === 'search_web') {
+      return { tag: 'SEARCH', cls: 'tag-user', text: raw.replace(/^(?:Web search|Search):\s*/i, '') };
+    }
+    if (tool === 'call_mcp_tool') return { tag: 'MCP', cls: 'tag-custom', text: raw.replace(/^MCP:\s*/, '') };
+    if (tool === 'invoke_subagent') return { tag: 'SUB', cls: 'tag-custom', text: raw.replace(/^Spawned:\s*/, '') };
+    if (tool === 'send_message') return { tag: 'MSG', cls: 'tag-custom', text: raw };
+    if (tool === 'ask_question') return { tag: 'ASK', cls: 'tag-tool', text: raw.replace(/^Ask:\s*/, '') };
+    if (tool === 'response') {
+      if (/^Thinking:\s*/.test(raw)) return { tag: 'THINK', cls: 'tag-dim', text: raw.replace(/^Thinking:\s*/, '') };
+      return { tag: 'REPLY', cls: 'tag-agent', text: raw.replace(/^Response:\s*/, '') };
+    }
+    return { tag: 'TOOL', cls: 'tag-dim', text: raw.replace(/^Tool:\s*/, '') };
+  }
+
   function stepItem(st) {
     const status = st.status || 'done';
     const showDot = status === 'running' || status === 'generating' || status === 'error' || status === 'canceled';
     const dot = showDot ? `<span class="state-dot ${esc(status)}" aria-hidden="true"></span>` : '';
+    const { tag, cls, text } = classifyStep(st);
     const hasMetrics = Boolean(st.has_usage || status === 'generating' || st.ttft_seconds != null || st.duration_seconds != null);
     let metricsHtml = '';
     if (hasMetrics) {
       const ttftText = st.ttft_seconds != null ? fmtSec(st.ttft_seconds) : (status === 'generating' ? '…' : '—');
       const e2eText = st.duration_seconds != null ? fmtSec(st.duration_seconds) : (status === 'generating' ? '…' : '—');
+      const cacheVal = Number(st.cache_read_tokens || 0);
       metricsHtml = `<div class="step-metrics num">
-        <span>In <strong>${fmtTok(st.input_tokens || 0)}</strong></span>
-        <span>Out <strong>${fmtTok(st.output_tokens || 0)}</strong></span>
-        <span>Cache <strong>${fmtTok(st.cache_read_tokens || 0)}</strong></span>
-        <span>TTFT <strong>${esc(ttftText)}</strong></span>
-        <span>E2E <strong>${esc(e2eText)}</strong></span>
+        <span class="m-cell"><span class="m-k">In</span><strong>${fmtTok(st.input_tokens || 0)}</strong></span>
+        <span class="m-cell"><span class="m-k">Out</span><strong>${fmtTok(st.output_tokens || 0)}</strong></span>
+        <span class="m-cell${cacheVal > 0 ? '' : ' is-zero'}"><span class="m-k">Cache</span><strong>${fmtTok(cacheVal)}</strong></span>
+        <span class="m-cell"><span class="m-k">TTFT</span><strong>${esc(ttftText)}</strong></span>
+        <span class="m-cell m-end"><span class="m-k">E2E</span><strong>${esc(e2eText)}</strong></span>
       </div>`;
     }
     return `<li class="step-item">
       <div class="step-top">
-        <div class="step-head">${dot}<span class="step-lbl">${esc(st.label)}</span></div>
-        <span class="step-idx num">${esc(fmtStepIdx(st))}</span>
+        <div class="step-head"><span class="step-tag ${cls}">${esc(tag)}</span><span class="step-lbl">${esc(text)}</span></div>
+        <span class="step-idx num">${dot}${esc(fmtStepIdx(st))}</span>
       </div>
       ${metricsHtml}
     </li>`;
@@ -595,6 +740,7 @@
     if (!totalRaw && !steps.length) return '';
     const state = r.state || 'idle';
     const stateLabel = STATE_LABELS[state] || state;
+    const isActive = state === 'running' || state === 'generating' || state === 'starting';
     const curAction = r.current_action || 'Idle';
     const curIdx = Number.isInteger(r.current_step_idx) ? r.current_step_idx : -1;
     const dur = fmtDur(r.duration_seconds);
@@ -608,21 +754,26 @@
     const visibleSteps = !canCollapse || showAllMainSteps ? ordered : ordered.slice(0, MAIN_STEP_DEFAULT_LIMIT);
     const hiddenCount = ordered.length - visibleSteps.length;
     const toggleBtn = canCollapse
-      ? `<button type="button" class="sub-toggle num" data-action="toggle-main-steps">${showAllMainSteps ? 'Show less' : `Show all ${ordered.length} (${hiddenCount} older)`}</button>`
+      ? `<button type="button" class="act-more num" data-action="toggle-main-steps">${showAllMainSteps ? 'Show less' : `Show all ${ordered.length} (${hiddenCount} older)`}</button>`
       : '';
+    const bannerText = isActive
+      ? curAction
+      : (curAction === 'Idle' ? 'Waiting for next prompt' : `Latest · ${curAction}`);
 
     return `<section>
       <h2>Activity <span class="hint num">${esc(metaParts.join(' · '))}</span></h2>
-      <div class="act-current">
-        <div class="act-cur-main">
-          <span class="state-dot ${esc(state)}" aria-hidden="true"></span>
+      <div class="act-card">
+        <div class="act-banner${isActive ? ' is-active' : ''}${visibleSteps.length ? '' : ' is-empty'}">
+          <div class="act-cur-main">
+            <span class="state-dot ${esc(state)}" aria-hidden="true"></span>
+            <span class="state-pill ${esc(state)}">${esc(stateLabel)}</span>
+            <span class="act-cur-text">${esc(bannerText)}</span>
+          </div>
           ${curIdx >= 0 ? `<span class="act-cur-idx num">#${curIdx + 1}</span>` : ''}
-          <span class="act-cur-text">${esc(curAction)}</span>
         </div>
-        <span class="state-pill ${esc(state)}">${esc(stateLabel)}</span>
+        ${visibleSteps.length ? `<ul class="act-steps">${visibleSteps.map((st) => stepItem(st)).join('')}</ul>` : ''}
+        ${toggleBtn}
       </div>
-      ${visibleSteps.length ? `<ul class="main-steps">${visibleSteps.map((st) => stepItem(st)).join('')}</ul>` : ''}
-      ${toggleBtn}
     </section>`;
   }
 
@@ -749,14 +900,102 @@
     return `<section><h2>${title} <span class="hint">${hint}</span></h2><ul class="files">${rows}</ul></section>`;
   }
 
+  function getLayout(r) {
+    const rawOrder = r?.hookConfig?.sectionOrder;
+    const rawHidden = r?.hookConfig?.hiddenSections;
+    const seen = new Set();
+    const order = [];
+    if (Array.isArray(rawOrder)) {
+      for (const id of rawOrder) {
+        if (SECTION_LABELS[id] && !seen.has(id)) {
+          seen.add(id);
+          order.push(id);
+        }
+      }
+    }
+    for (const id of DEFAULT_SECTIONS) {
+      if (!seen.has(id)) order.push(id);
+    }
+    const hiddenSet = new Set(Array.isArray(rawHidden) ? rawHidden.filter((id) => SECTION_LABELS[id]) : []);
+    return { order, hiddenSet };
+  }
+
+  function layoutPanel(order, hiddenSet) {
+    if (!layoutOpen) return '';
+    const isDefault = hiddenSet.size === 0 && order.every((id, i) => id === DEFAULT_SECTIONS[i]);
+    const rows = order.map((id, idx) => {
+      const label = SECTION_LABELS[id];
+      const isHidden = hiddenSet.has(id);
+      return `<li class="layout-row${isHidden ? ' is-hidden' : ''}" draggable="true" data-sec-row="${esc(id)}">
+        <div class="layout-left">
+          <span class="drag-grip" aria-hidden="true">⠿</span>
+          <label class="layout-chk">
+            <input type="checkbox" data-action="toggle-sec" data-sec="${esc(id)}"${isHidden ? '' : ' checked'}>
+            <span>${esc(label)}</span>
+          </label>
+        </div>
+        <div class="layout-btns">
+          <button type="button" class="icon-btn" data-action="move-sec" data-sec="${esc(id)}" data-dir="-1" aria-label="Move ${esc(label)} up"${idx === 0 ? ' disabled' : ''}>↑</button>
+          <button type="button" class="icon-btn" data-action="move-sec" data-sec="${esc(id)}" data-dir="1" aria-label="Move ${esc(label)} down"${idx === order.length - 1 ? ' disabled' : ''}>↓</button>
+        </div>
+      </li>`;
+    }).join('');
+    return `<div class="layout-card" role="region" aria-label="Panel layout settings">
+      <div class="layout-head">
+        <span>Panel layout</span>
+        <div class="sub-actions">
+          <button type="button" class="btn-xs" data-action="reset-layout"${isDefault ? ' disabled' : ''}>Reset</button>
+          <button type="button" class="btn-xs" data-action="close-layout">Done</button>
+        </div>
+      </div>
+      <ul class="layout-list">${rows}</ul>
+    </div>`;
+  }
+
+  function renderSections(r, order, hiddenSet) {
+    const out = [];
+    let renderedCount = 0;
+    for (const id of order) {
+      if (hiddenSet.has(id)) continue;
+      let html = '';
+      if (id === 'grid') {
+        html = renderedCount === 0 ? grid(r) : `<section><h2>Usage grid</h2>${grid(r)}</section>`;
+      } else if (id === 'token_usage') {
+        html = categories(r);
+      } else if (id === 'activity') {
+        html = activitySection(r);
+      } else if (id === 'subagents') {
+        html = subagentsSection(r);
+      } else if (id === 'checkpoints') {
+        html = checkpoints(r);
+      } else if (id === 'context_files') {
+        html = `${files('Knowledge files', '/rules', r.knowledge_files)}${files('Artifact files', '/artifact', r.artifact_files)}${files('Skill files', '/skill', r.skill_files)}`;
+      } else if (id === 'system_files') {
+        html = files('System files', 'auto-loaded', r.system_files);
+      }
+      if (html) {
+        out.push(html);
+        renderedCount += 1;
+      }
+    }
+    return out.join('');
+  }
+
   function render(r) {
     const limit = r.limit_tokens;
+    const { order, hiddenSet } = getLayout(r);
+    const visibleCount = DEFAULT_SECTIONS.length - hiddenSet.size;
+    const layoutLabel = hiddenSet.size ? `Layout (${visibleCount}/${DEFAULT_SECTIONS.length})` : 'Layout';
     main.innerHTML = `
       ${navBar(r)}
       <div class="top">
-        <div class="model"><span class="live on" title="Live"></span>${esc(r.model)}</div>
-        <button type="button" id="copy" title="Copy the report as the CLI prints it">Copy as text</button>
+        <div class="model"><span class="live on" title="Live"></span><span class="model-name">${esc(r.model)}</span></div>
+        <div class="top-actions">
+          <button type="button" id="layout-btn" class="${layoutOpen ? 'btn-active' : ''}" aria-expanded="${layoutOpen}">${esc(layoutLabel)}</button>
+          <button type="button" id="copy" title="Copy the report as the CLI prints it">Copy as text</button>
+        </div>
       </div>
+      ${layoutPanel(order, hiddenSet)}
       <div class="usage">
         <span class="big num">${fmtTok(r.used_tokens)}</span>
         <span class="of">/ ${limit ? fmtTok(limit) : 'Unknown'} tokens</span>
@@ -766,15 +1005,7 @@
       ${cacheLine(r)}
       ${tpsLine(r)}
       ${hookLine(r)}
-      ${grid(r)}
-      ${categories(r)}
-      ${activitySection(r)}
-      ${subagentsSection(r)}
-      ${checkpoints(r)}
-      ${files('Knowledge files', '/rules', r.knowledge_files)}
-      ${files('Artifact files', '/artifact', r.artifact_files)}
-      ${files('Skill files', '/skill', r.skill_files)}
-      ${files('System files', 'auto-loaded', r.system_files)}
+      ${renderSections(r, order, hiddenSet)}
       <footer><span>Related: /artifact · /skill · /rewind</span><span>Updated ${esc(new Date(r.updatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}</span></footer>`;
   }
 
@@ -785,8 +1016,35 @@
       copy(btn);
       return;
     }
+    if (btn.id === 'layout-btn') {
+      layoutOpen = !layoutOpen;
+      if (report) render(report);
+      return;
+    }
     const action = btn.dataset.action;
     const id = btn.dataset.id || '';
+    if (action === 'close-layout') {
+      layoutOpen = false;
+      if (report) render(report);
+      return;
+    }
+    if (action === 'reset-layout') {
+      updateHookConfig({ sectionOrder: [...DEFAULT_SECTIONS], hiddenSections: [] });
+      return;
+    }
+    if (action === 'move-sec' && report) {
+      const sec = btn.dataset.sec || '';
+      const dir = Number(btn.dataset.dir || 0);
+      const { order } = getLayout(report);
+      const idx = order.indexOf(sec);
+      const nextIdx = idx + dir;
+      if (idx >= 0 && nextIdx >= 0 && nextIdx < order.length) {
+        const nextOrder = [...order];
+        [nextOrder[idx], nextOrder[nextIdx]] = [nextOrder[nextIdx], nextOrder[idx]];
+        updateHookConfig({ sectionOrder: nextOrder });
+      }
+      return;
+    }
     if (action === 'set-alert') {
       const mode = btn.dataset.mode || '';
       if (mode) updateHookConfig({ agentAlert: mode });
@@ -812,6 +1070,68 @@
       if (window.sidecar?.ui?.toggleConversation) {
         window.sidecar.ui.toggleConversation(id);
       }
+    }
+  });
+
+  main.addEventListener('change', (event) => {
+    const input = event.target;
+    if (input && input.dataset?.action === 'toggle-sec' && report) {
+      const sec = input.dataset.sec || '';
+      if (!SECTION_LABELS[sec]) return;
+      const { hiddenSet } = getLayout(report);
+      if (input.checked) hiddenSet.delete(sec);
+      else hiddenSet.add(sec);
+      updateHookConfig({ hiddenSections: Array.from(hiddenSet) });
+    }
+  });
+
+  main.addEventListener('dragstart', (event) => {
+    const row = event.target.closest?.('li[data-sec-row]');
+    if (!row) return;
+    dragSectionId = row.dataset.secRow || '';
+    if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
+  });
+
+  main.addEventListener('dragover', (event) => {
+    const row = event.target.closest?.('li[data-sec-row]');
+    if (!row || !dragSectionId || row.dataset.secRow === dragSectionId) return;
+    event.preventDefault();
+    for (const el of main.querySelectorAll('.layout-row.drag-over')) el.classList.remove('drag-over');
+    row.classList.add('drag-over');
+  });
+
+  main.addEventListener('dragleave', (event) => {
+    const row = event.target.closest?.('li[data-sec-row]');
+    if (row && !row.contains(event.relatedTarget)) row.classList.remove('drag-over');
+  });
+
+  main.addEventListener('drop', (event) => {
+    const row = event.target.closest?.('li[data-sec-row]');
+    for (const el of main.querySelectorAll('.layout-row.drag-over')) el.classList.remove('drag-over');
+    if (!row || !dragSectionId || !report) return;
+    event.preventDefault();
+    const targetSec = row.dataset.secRow || '';
+    if (!targetSec || targetSec === dragSectionId) return;
+    const { order } = getLayout(report);
+    const fromIdx = order.indexOf(dragSectionId);
+    const toIdx = order.indexOf(targetSec);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const nextOrder = [...order];
+    nextOrder.splice(fromIdx, 1);
+    nextOrder.splice(toIdx, 0, dragSectionId);
+    dragSectionId = '';
+    updateHookConfig({ sectionOrder: nextOrder });
+  });
+
+  main.addEventListener('dragend', () => {
+    dragSectionId = '';
+    for (const el of main.querySelectorAll('.layout-row.drag-over')) el.classList.remove('drag-over');
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && layoutOpen) {
+      layoutOpen = false;
+      if (report) render(report);
     }
   });
 
@@ -848,6 +1168,11 @@
   }
 
   async function updateHookConfig(patch) {
+    if (report) {
+      report.hookConfig = { ...(report.hookConfig || {}), ...patch };
+      lastJson = JSON.stringify(report);
+      render(report);
+    }
     try {
       const res = await doFetch('/api/config', {
         method: 'POST',

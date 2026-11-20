@@ -589,8 +589,8 @@
     if (v <= 0) return '0s';
     if (v < 1) return `${v.toFixed(2).replace(/0$/, '')}s`;
     if (v < 10) return `${v.toFixed(1).replace(/\.0$/, '')}s`;
-    if (v < 60) return `${Math.round(v)}s`;
     const total = Math.round(v);
+    if (total < 60) return `${total}s`;
     if (total < 3600) {
       const m = Math.floor(total / 60);
       const s = total % 60;
@@ -1305,6 +1305,7 @@
 
   let pollTimer = null;
   let refreshing = false;
+  let refreshPending = false;
 
   function isReportActive(r) {
     if (!r) return false;
@@ -1333,13 +1334,24 @@
   }
 
   async function refresh() {
-    if (document.hidden || refreshing) return;
+    if (document.hidden) return;
+    if (refreshing) {
+      refreshPending = true;
+      return;
+    }
+    if (pollTimer) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
     refreshing = true;
+    const reqTarget = targetId;
+    const reqWorkspace = workspace;
     try {
-      const qs = new URLSearchParams({ conversationId, workspace });
-      if (targetId) qs.set('targetId', targetId);
+      const qs = new URLSearchParams({ conversationId, workspace: reqWorkspace });
+      if (reqTarget) qs.set('targetId', reqTarget);
       const res = await doFetch(`/api/report?${qs}`);
       const data = await res.json();
+      if (reqTarget !== targetId || reqWorkspace !== workspace) return;
       if (data.error === 'no-conversation') return showMessage('Open a conversation to see its context usage.');
       if (data.error === 'no-database') return showMessage('This conversation has no saved data yet. Send a message first.');
       if (data.error) return showMessage(`Couldn't read this conversation: ${data.message || data.error}`);
@@ -1349,11 +1361,19 @@
       report = data;
       render(data);
     } catch {
-      const dot = document.querySelector('.live');
-      if (dot) dot.classList.remove('on');
+      if (reqTarget === targetId && reqWorkspace === workspace) {
+        const dot = document.querySelector('.live');
+        if (dot) dot.classList.remove('on');
+      }
     } finally {
       refreshing = false;
-      scheduleNextPoll();
+      if (refreshPending && !document.hidden) {
+        refreshPending = false;
+        refresh();
+      } else {
+        refreshPending = false;
+        scheduleNextPoll();
+      }
     }
   }
 

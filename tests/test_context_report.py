@@ -97,9 +97,15 @@ class ConversationDB:
         self.n += 1
 
     def generation(self, groups: list[bytes], max_context: int = 1_000_000, usage: bytes = b"", checkpoint_index: int = -1,
-                   model: str = "test-model", display_name: str = "Test Model"):
+                   model: str = "test-model", display_name: str = "Test Model", ttft_sec: int = 0, stream_sec: int = 0):
         cwm = m(f(1, 0), f(3, m(*[f(1, g) for g in groups])), f(4, max_context))
-        chat = m(f(4, usage), f(9, m(f(2, checkpoint_index), f(10, cwm))), f(21, display_name) if display_name else b"")
+        chat = m(
+            f(4, usage),
+            f(9, m(f(2, checkpoint_index), f(10, cwm))),
+            f(11, f(1, ttft_sec)) if ttft_sec else b"",
+            f(12, f(1, stream_sec)) if stream_sec else b"",
+            f(21, display_name) if display_name else b"",
+        )
         data = m(f(1, chat), f(3, f(28, model)))
         self.conn.execute("INSERT INTO gen_metadata (idx, data) VALUES ((SELECT COUNT(*) FROM gen_metadata), ?)", (data,))
 
@@ -649,7 +655,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(parsed["cfg"]["hiddenSections"], ["system_files"])
 
     def test_waiting_ttft_and_compacting_states(self):
-        # 1. In-DB PLANNER_RESPONSE before first token arrives -> waiting_ttft
+        # 1. In-DB PLANNER_RESPONSE before first token arrives -> waiting_ttft (even if gen_metadata holds prior call usage)
         self.db.step(USER_INPUT, payload_field=P_USER, payload=user_input("hello"))
         self.db.step(
             PLANNER_RESPONSE,
@@ -658,11 +664,19 @@ class ReportTest(unittest.TestCase):
             payload=b"",
             status=8,  # GENERATING with empty text and no first_token_at
         )
+        self.db.generation(
+            [group(1, 4000)],
+            usage=usage(input_tokens=4000, output=120, cache_read=1000),
+            ttft_sec=2,
+            stream_sec=3,
+        )
         r_ttft = self.report()
         self.assertEqual(r_ttft["state"], "waiting_ttft")
         self.assertEqual(r_ttft["current_action"], "Waiting for first token…")
         self.assertEqual(r_ttft["current_step_started_at"], 3000.0)
         self.assertEqual(r_ttft["recent_steps"][-1]["phase"], "waiting_ttft")
+        self.assertFalse(r_ttft["recent_steps"][-1]["has_usage"])
+        self.assertIsNone(r_ttft["recent_steps"][-1]["ttft_seconds"])
         self.assertEqual(r_ttft["recent_steps"][-1]["started_at"], 3000.0)
 
         # 2. In-DB CHECKPOINT with status=RUNNING -> compacting
@@ -753,6 +767,46 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(synced_bg["state"], "waiting_ttft")
         self.assertEqual(synced_bg["recent_steps"][-1]["phase"], "waiting_ttft")
         self.assertEqual(synced_bg["recent_steps"][-2]["status"], "done")
+
+        # 6. Superseded or terminated in-flight steps close cleanly without stuck live statuses
+        stale_db_path = self.home / "stale_inflight.db"
+        stale_db = ConversationDB(stale_db_path)
+        stale_db.step(CHECKPOINT, metadata=f(1, f(1, 3400)), payload_field=P_CHECKPOINT, payload=f(1, 0), status=2)
+        stale_db.step(PLANNER_RESPONSE, metadata=f(1, f(1, 3410)), payload_field=P_PLANNER, payload=b"", status=8)
+        stale_db.executor_meta(term_reason=2, last_step_idx=1)  # USER_CANCELED covering both steps
+        stale_db.close()
+        r_stale = json.loads(subprocess.check_output([sys.executable, str(SCRIPT), "--db", str(stale_db_path), "--json"], text=True))
+        self.assertEqual(r_stale["state"], "canceled")
+        self.assertEqual(r_stale["current_action"], "Model response")
+        self.assertEqual([s["status"] for s in r_stale["recent_steps"]], ["done", "done"])
+        self.assertEqual(r_stale["recent_steps"][0]["label"], "Compacted context (Checkpoint #1)")
+        self.assertEqual(r_stale["recent_steps"][1]["phase"], "done")
+
+        # 7. Foreground running tool finishing before SQLite flush + auto-compact + IDLE cleanup + drilled subagent maxRecent=24
+        self.assertIsNone(r_mt["last_step_at"])  # uncompleted foreground tool does not seed last_step_at with its start time
+        js_edges = (
+            f"import {{ applyLiveAgentState }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const fg = {json.dumps(r_mt)};\n"
+            f"applyLiveAgentState(fg, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 5 }});\n"
+            f"const autoCk = {{ conversation_id: 'auto-ck', step_count: 3, request_budget_tokens: 200000, budget_used_tokens: 205000, checkpoint_count: 2, recent_steps: [] }};\n"
+            f"applyLiveAgentState(autoCk, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 4 }});\n"
+            f"const idleClose = JSON.parse(JSON.stringify(autoCk));\n"
+            f"applyLiveAgentState(idleClose, {{ status: 'CASCADE_RUN_STATUS_IDLE' }});\n"
+            f"const drilledSub = {{ conversation_id: 'sub-24', step_count: 10, recent_steps: Array.from({{ length: 10 }}, (_, i) => ({{ idx: i, status: 'done', label: 's' + i }})) }};\n"
+            f"applyLiveAgentState(drilledSub, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 11 }}, true, 24);\n"
+            f"console.log(JSON.stringify({{ fg, autoCk, idleClose, drilledLen: drilledSub.recent_steps.length }}));\n"
+        )
+        edges = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_edges], text=True))
+        self.assertEqual(edges["fg"]["state"], "waiting_ttft")
+        self.assertGreater(edges["fg"]["recent_steps"][-1]["started_at"], 1_000_000_000)
+        self.assertEqual(edges["fg"]["recent_steps"][-2]["status"], "done")
+        self.assertEqual(edges["autoCk"]["state"], "compacting")
+        self.assertIn("auto · Checkpoint #3", edges["autoCk"]["current_action"])
+        self.assertEqual(edges["idleClose"]["state"], "idle")
+        self.assertIsNone(edges["idleClose"]["current_step_started_at"])
+        self.assertEqual(edges["idleClose"]["recent_steps"][-1]["status"], "done")
+        self.assertEqual(edges["idleClose"]["recent_steps"][-1]["label"], "Compacted context (auto · Checkpoint #3)")
+        self.assertEqual(edges["drilledLen"], 11)
 
 
 class FormatTest(unittest.TestCase):

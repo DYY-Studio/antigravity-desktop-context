@@ -6,7 +6,7 @@
 // catalog (GetAvailableModels), like the agy CLI.
 
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
@@ -189,6 +189,18 @@ export function readHookConfig() {
   }
 }
 
+function writeJsonAtomic(filePath, value, spaces = 0) {
+  mkdirSync(PLUGIN_STATE_DIR, { recursive: true });
+  const tmp = `${filePath}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(value, null, spaces));
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* ignore cleanup failure */ }
+    throw err;
+  }
+}
+
 export function writeHookConfig(patch) {
   const current = readHookConfig();
   const next = {
@@ -197,8 +209,7 @@ export function writeHookConfig(patch) {
     sectionOrder: patch?.sectionOrder !== undefined ? normalizeSectionOrder(patch.sectionOrder) : current.sectionOrder,
     hiddenSections: patch?.hiddenSections !== undefined ? normalizeHiddenSections(patch.hiddenSections) : current.hiddenSections,
   };
-  mkdirSync(PLUGIN_STATE_DIR, { recursive: true });
-  writeFileSync(CONFIG_PATH, JSON.stringify(next, null, 2));
+  writeJsonAtomic(CONFIG_PATH, next, 2);
   return next;
 }
 
@@ -214,11 +225,10 @@ function readAlertStateMap() {
 
 function writeAlertStateMap(map) {
   try {
-    mkdirSync(PLUGIN_STATE_DIR, { recursive: true });
     const entries = Object.entries(map || {})
       .sort((a, b) => (b[1]?.updatedAt || 0) - (a[1]?.updatedAt || 0))
       .slice(0, 100);
-    writeFileSync(ALERT_STATE_PATH, JSON.stringify(Object.fromEntries(entries)));
+    writeJsonAtomic(ALERT_STATE_PATH, Object.fromEntries(entries));
   } catch {
     // Ignore transient state write errors in hooks.
   }
@@ -692,7 +702,7 @@ function clearInflightStarts(convId) {
   }
 }
 
-export function applyLiveAgentState(target, live, isSubagent = false) {
+export function applyLiveAgentState(target, live, isSubagent = false, maxRecent = isSubagent ? 6 : 24) {
   if (!target || !live) return;
   const status = live.status || '';
   const term = live.latestExecutorTerminationReason || '';
@@ -713,6 +723,7 @@ export function applyLiveAgentState(target, live, isSubagent = false) {
       const prevTail = Array.isArray(target.recent_steps) ? target.recent_steps[target.recent_steps.length - 1] : null;
       if (prevTail && prevTail.status === 'running') {
         prevTail.status = 'done';
+        prevTail.phase = 'done';
         delete prevTail.active_tool_started_at;
       }
     }
@@ -737,7 +748,7 @@ export function applyLiveAgentState(target, live, isSubagent = false) {
     const prevTurnEndedAtTail = Number.isInteger(target.term_step_idx) && target.term_step_idx >= dbSteps - 1;
     const lastAt = Number(target.last_step_at) || 0;
     let startedAt;
-    if (!prevTurnEndedAtTail && lastAt > 0 && nowSec - lastAt >= 0 && nowSec - lastAt < 300) {
+    if (!prevTurnEndedAtTail && !target.has_inflight_step && lastAt > 0 && nowSec - lastAt >= 0 && nowSec - lastAt < 300) {
       startedAt = lastAt;
     } else {
       startedAt = inflightStartMap.get(startKey);
@@ -807,7 +818,6 @@ export function applyLiveAgentState(target, live, isSubagent = false) {
     target.current_step_started_at = startedAt;
     target.current_action = label;
     target.observed_step_count = (Number(target.observed_step_count) || 0) + 1;
-    const maxRecent = isSubagent ? 6 : 24;
     const steps = Array.isArray(target.recent_steps) ? [...target.recent_steps, synthetic] : [synthetic];
     target.recent_steps = steps.length > maxRecent ? steps.slice(-maxRecent) : steps;
   } else if (status === 'CASCADE_RUN_STATUS_IDLE') {
@@ -820,14 +830,24 @@ export function applyLiveAgentState(target, live, isSubagent = false) {
       target.state = 'canceled';
     } else if (ACTIVE_SUBAGENT_STATES.has(target.state)) {
       target.state = 'idle';
-      target.current_step_started_at = null;
     }
+    target.current_step_started_at = null;
     if (Array.isArray(target.recent_steps) && target.recent_steps.length) {
       const tail = target.recent_steps[target.recent_steps.length - 1];
       if (tail && ACTIVE_SUBAGENT_STATES.has(tail.status)) {
+        const prevStatus = tail.status;
+        const prevLabel = tail.label;
         tail.status = 'done';
         tail.phase = 'done';
         delete tail.active_tool_started_at;
+        if (prevStatus === 'compacting' && typeof tail.label === 'string') {
+          tail.label = tail.label.replace(/^Compacting context…/, 'Compacted context');
+        } else if (prevStatus === 'waiting_ttft' && tail.label === 'Waiting for first token…') {
+          tail.label = 'Model response';
+        }
+        if (target.current_action === prevLabel && tail.label !== prevLabel) {
+          target.current_action = tail.label;
+        }
       }
     }
   }
@@ -887,7 +907,7 @@ async function report(conversationId, workspaceUri, targetId) {
   if (isChildOfHost && !parsed.parent_conversation_id) {
     parsed.parent_conversation_id = hostId;
   }
-  applyLiveAgentState(parsed, liveSummaries[activeId], Boolean(parsed.parent_conversation_id || parsed.subagent_info));
+  applyLiveAgentState(parsed, liveSummaries[activeId], Boolean(parsed.parent_conversation_id || parsed.subagent_info), 24);
   const result = {
     ...parsed,
     host_conversation_id: hostId || activeId,

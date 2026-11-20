@@ -1471,6 +1471,7 @@ def aggregate_observed_steps(
     gen: Msg | None = None,
     is_subagent: bool = False,
     term_step_idx: int = -1,
+    step_summaries: dict[int, dict | None] | None = None,
 ) -> list[dict]:
     entries: list[dict] = []
     active_llm: dict | None = None
@@ -1484,7 +1485,11 @@ def aggregate_observed_steps(
 
         if step.type == 23 or step.payload(STEP_CHECKPOINT) is not None:
             active_llm = None
-            ck_sum = summarize_step(step, is_subagent=is_subagent)
+            ck_sum = (
+                step_summaries[step.pos]
+                if (step_summaries is not None and step.pos in step_summaries)
+                else summarize_step(step, is_subagent=is_subagent)
+            )
             if ck_sum is not None:
                 entries.append({
                     "idx": step.pos,
@@ -1531,7 +1536,11 @@ def aggregate_observed_steps(
             last_pr_entry = entry
             continue
 
-        tsum = summarize_step(step, is_subagent=is_subagent)
+        tsum = (
+            step_summaries[step.pos]
+            if (step_summaries is not None and step.pos in step_summaries)
+            else summarize_step(step, is_subagent=is_subagent)
+        )
         if tsum is None:
             continue
         if active_llm is not None:
@@ -1570,7 +1579,7 @@ def aggregate_observed_steps(
                 "started_at": round(t_start, 2) if t_start > 0.0 else None,
             })
 
-    if last_pr_entry is not None and gen is not None:
+    if last_pr_entry is not None and not last_pr_entry["_in_flight"] and gen is not None:
         chat = gen.msg(1)
         gen_u = chat.msg(4) if chat is not None else None
         if gen_u is not None:
@@ -1600,11 +1609,19 @@ def aggregate_observed_steps(
                 last_pr_entry["ttft_seconds"] = round(g_ttft, 2)
                 last_pr_entry["duration_seconds"] = round(g_dur, 2)
 
+    active_entry_statuses = ("running", "generating", "waiting_ttft", "compacting", "pending", "waiting")
     for idx_e, e in enumerate(entries):
-        if e["kind"] == "llm":
-            if (idx_e < len(entries) - 1 or (term_step_idx >= 0 and term_step_idx >= e["end_idx"])) and e["status"] == "running":
+        closed = idx_e < len(entries) - 1 or (term_step_idx >= 0 and term_step_idx >= e["end_idx"])
+        if closed:
+            e.pop("active_tool_started_at", None)
+            if e.get("_in_flight"):
+                e["_in_flight"] = False
+            if e["status"] in active_entry_statuses:
                 e["status"] = "done"
-                e.pop("active_tool_started_at", None)
+                e["phase"] = "done"
+                if e["kind"] == "checkpoint" and isinstance(e.get("label"), str):
+                    e["label"] = e["label"].replace("Compacting context…", "Compacted context", 1)
+        if e["kind"] == "llm":
             _finalize_llm_entry(e)
     return entries
 
@@ -1620,9 +1637,11 @@ def collect_activity_summary(
 ) -> dict:
     start_ts, end_ts, duration = step_timestamps(steps, created_at)
     raw_summaries: list[dict] = []
+    step_summaries: dict[int, dict | None] = {}
     has_reported = False
     for s in steps:
         summary = summarize_step(s, is_subagent=is_subagent)
+        step_summaries[s.pos] = summary
         if summary is not None:
             raw_summaries.append(summary)
             if is_subagent and summary["tool"] == "send_message" and s.status == STATUS_DONE:
@@ -1639,7 +1658,9 @@ def collect_activity_summary(
     )
     last_step_is_compact_cmd = bool(last_step is not None and _is_compact_user_input(last_step))
     if last_step is not None and not (
-        last_detached_bg and pb_seconds(last_step.md.msg(7)) == 0.0 and pb_seconds(last_step.md.msg(8)) == 0.0
+        (last_detached_bg or has_inflight_step)
+        and pb_seconds(last_step.md.msg(7)) == 0.0
+        and pb_seconds(last_step.md.msg(8)) == 0.0
     ):
         last_ts = _step_last_timestamp(last_step)
     else:
@@ -1677,6 +1698,14 @@ def collect_activity_summary(
     else:
         state = "idle"
 
+    observed = aggregate_observed_steps(
+        steps,
+        gen,
+        is_subagent=is_subagent,
+        term_step_idx=term_step_idx,
+        step_summaries=step_summaries,
+    )
+
     current_step_idx = last_step.pos if last_step is not None else -1
     if has_inflight_step and last_summary is not None:
         current_action = last_summary["label"]
@@ -1692,6 +1721,9 @@ def collect_activity_summary(
         ):
             current_action = raw_summaries[-2]["label"]
             current_step_idx = raw_summaries[-2]["idx"]
+        elif raw_summaries[-1]["status"] in ("waiting_ttft", "generating", "compacting") and observed:
+            current_action = observed[-1]["label"]
+            current_step_idx = observed[-1]["idx"]
         else:
             current_action = raw_summaries[-1]["label"]
             current_step_idx = raw_summaries[-1]["idx"]
@@ -1700,7 +1732,6 @@ def collect_activity_summary(
     else:
         current_action = "Idle"
 
-    observed = aggregate_observed_steps(steps, gen, is_subagent=is_subagent, term_step_idx=term_step_idx)
     return {
         "state": state,
         "termination_reason": term_reason,

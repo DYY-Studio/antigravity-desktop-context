@@ -808,6 +808,115 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(edges["idleClose"]["recent_steps"][-1]["label"], "Compacted context (auto · Checkpoint #3)")
         self.assertEqual(edges["drilledLen"], 11)
 
+    def test_report_cache_incremental_and_worker_protocol(self):
+        self.db.close()
+        # 1. Start with an in-flight waiting-TTFT planner step and an in-flight tool step
+        db_path = self.home / "inc_main.db"
+        sub_path = self.home / "inc_sub.db"
+
+        sub = ConversationDB(sub_path)
+        sub.trajectory_meta(parent_id="inc_main", root_id="inc_main", role="Worker", type_name="research", created_at=100)
+        sub.step(USER_INPUT, metadata=f(1, f(1, 100)), payload_field=P_USER, payload=f(2, "go"))
+        sub.step(PLANNER_RESPONSE, metadata=f(1, f(1, 101)), payload_field=P_PLANNER, payload=f(1, "working"), status=8)
+        sub.close()
+
+        db = ConversationDB(db_path)
+        db.step(USER_INPUT, metadata=f(1, f(1, 1000)), payload_field=P_USER, payload=f(2, "hello"))
+        # Earlier in-flight tool step (pos 1) that will finish later
+        db.step(GENERIC, metadata=m(f(1, f(1, 1001)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "echo hi"}))))),
+                payload_field=context_report.STEP_GENERIC, payload=f(2, f(1, "running")), status=2)
+        # Tail waiting-TTFT planner step (pos 2)
+        db.step(PLANNER_RESPONSE, metadata=f(1, f(1, 1002)), payload_field=P_PLANNER, payload=b"", status=8)
+        db.close()
+
+        cache = context_report.ReportCache()
+        p1, *_ = context_report.build_report(db_path, cache=cache)
+        p1_full, *_ = context_report.build_report(db_path, cache=None)
+        self.assertEqual(p1, p1_full)
+        self.assertEqual(p1["state"], "waiting_ttft")
+        self.assertEqual(len(p1["subagents"]), 1)
+        self.assertEqual(p1["subagents"][0]["state"], "generating")
+
+        # 2. In-place TTFT -> Thinking/Gen update on tail + earlier in-flight tool completes + new step appended
+        conn = sqlite3.connect(db_path)
+        md_tool_done = m(f(1, f(1, 1001)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "echo hi"})))), f(7, f(1, 1005)))
+        pb_tool_done = m(f(1, GENERIC), f(4, 3), f(5, md_tool_done), f(context_report.STEP_GENERIC, f(2, f(1, "done"))))
+        conn.execute("UPDATE steps SET status = 3, metadata = ?, step_payload = ? WHERE idx = 1", (md_tool_done, pb_tool_done))
+
+        md_gen = m(f(1, f(1, 1002)), f(6, f(1, 1004)))
+        pb_gen = m(f(1, PLANNER_RESPONSE), f(4, 8), f(5, md_gen), f(P_PLANNER, f(8, "thinking now")))
+        conn.execute("UPDATE steps SET status = 8, metadata = ?, step_payload = ? WHERE idx = 2", (md_gen, pb_gen))
+        conn.commit()
+        conn.close()
+        # Bump mtime to guarantee stamp change even on coarse filesystems
+        st = db_path.stat()
+        os.utime(db_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+        p2, *_ = context_report.build_report(db_path, cache=cache)
+        p2_full, *_ = context_report.build_report(db_path, cache=None)
+        self.assertEqual(p2, p2_full)
+        self.assertEqual(p2["state"], "generating")
+        self.assertEqual(p2["recent_steps"][-1]["phase"], "thinking")
+        self.assertEqual(p2["recent_steps"][0]["status"], "done")
+
+        # 3. Update subagent DB -> cached subagent invalidates and updates
+        conn_s = sqlite3.connect(sub_path)
+        md_s_done = m(f(1, f(1, 101)), f(7, f(1, 105)))
+        pb_s_done = m(f(1, PLANNER_RESPONSE), f(4, 3), f(5, md_s_done), f(P_PLANNER, f(1, "finished")))
+        conn_s.execute("UPDATE steps SET status = 3, metadata = ?, step_payload = ? WHERE idx = 1", (md_s_done, pb_s_done))
+        conn_s.execute("INSERT INTO executor_metadata (idx, data) VALUES (0, ?)", (m(f(1, 4), f(3, 1)),))
+        conn_s.commit()
+        conn_s.close()
+        st_s = sub_path.stat()
+        os.utime(sub_path, ns=(st_s.st_atime_ns, st_s.st_mtime_ns + 1_000_000))
+
+        p3, *_ = context_report.build_report(db_path, cache=cache)
+        p3_full, *_ = context_report.build_report(db_path, cache=None)
+        self.assertEqual(p3, p3_full)
+        self.assertEqual(p3["subagents"][0]["state"], "idle")
+
+        # 4. Simulate /rewind (step deletion) -> incremental loader falls back to full reload cleanly
+        conn = sqlite3.connect(db_path)
+        conn.execute("DELETE FROM steps WHERE idx >= 2")
+        conn.commit()
+        conn.close()
+        st = db_path.stat()
+        os.utime(db_path, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+
+        p4, *_ = context_report.build_report(db_path, cache=cache)
+        p4_full, *_ = context_report.build_report(db_path, cache=None)
+        self.assertEqual(p4, p4_full)
+        self.assertEqual(p4["step_count"], 2)
+
+        # 5. Persistent --worker NDJSON protocol handles valid, error, and follow-up requests
+        with subprocess.Popen(
+            [sys.executable, str(SCRIPT), "--worker"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        ) as proc:
+            reqs = [
+                {"id": 1, "db": str(db_path)},
+                {"id": 2, "db": str(self.home / "missing.db")},
+                {"id": 3, "db": str(db_path)},
+            ]
+            for r in reqs:
+                proc.stdin.write(json.dumps(r) + "\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            lines = [json.loads(ln) for ln in proc.stdout.read().splitlines() if ln.strip()]
+            proc.wait(timeout=10)
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[0]["ok"])
+        self.assertEqual(lines[0]["id"], 1)
+        self.assertEqual(lines[0]["result"], p4)
+        self.assertFalse(lines[1]["ok"])
+        self.assertEqual(lines[1]["id"], 2)
+        self.assertTrue(lines[2]["ok"])
+        self.assertEqual(lines[2]["result"], p4)
+
 
 class FormatTest(unittest.TestCase):
     def test_model_label(self):

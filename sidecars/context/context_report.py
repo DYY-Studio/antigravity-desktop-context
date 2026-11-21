@@ -36,6 +36,7 @@ class Msg:
 
     def __init__(self, buf: bytes | None):
         self.fields: dict[int, list] = {}
+        self._msg_cache: dict[int, Msg] = {}
         pos, n = 0, len(buf or b"")
         while pos < n:
             try:
@@ -75,7 +76,14 @@ class Msg:
         return self.bytes(fn).decode("utf-8", errors="replace")
 
     def msg(self, fn: int) -> "Msg | None":
-        return Msg(self.bytes(fn)) if self.has(fn) else None
+        cached = self._msg_cache.get(fn)
+        if cached is not None:
+            return cached
+        if not self.has(fn):
+            return None
+        m = Msg(self.bytes(fn))
+        self._msg_cache[fn] = m
+        return m
 
     def msgs(self, fn: int) -> list["Msg"]:
         return [Msg(v) for v in self.fields.get(fn, []) if isinstance(v, bytes)]
@@ -989,6 +997,234 @@ def render(
 # --- subagents & metadata ----------------------------------------------------
 
 
+def _file_stat(path: Path | str) -> tuple[int, int]:
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def _db_stamp(db_path: Path) -> tuple[int, int, int, int]:
+    s1 = _file_stat(db_path)
+    s2 = _file_stat(f"{db_path}-wal")
+    return (s1[0], s1[1], s2[0], s2[1])
+
+
+def _load_conn_bundle(conn: sqlite3.Connection) -> tuple[list[Step], Msg | None, Msg | None, int, int]:
+    rows = conn.execute("SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx").fetchall()
+    steps = [Step(pos, r[4] or b"", r[1], r[2], r[3]) for pos, r in enumerate(rows)]
+    grow = conn.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
+    gen = Msg(grow[0]) if grow and grow[0] else None
+    tmb, term_reason, term_step_idx = _read_meta_from_conn(conn)
+    return steps, gen, tmb, term_reason, term_step_idx
+
+
+def _read_meta_from_conn(conn: sqlite3.Connection) -> tuple[Msg | None, int, int]:
+    tmb = None
+    term_reason = 0
+    term_step_idx = -1
+    try:
+        row = conn.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+        if row and row[0]:
+            tmb = Msg(row[0])
+    except sqlite3.Error:
+        pass
+    try:
+        erow = conn.execute("SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1").fetchone()
+        if erow and erow[0]:
+            em = Msg(erow[0])
+            term_reason = em.int(1)
+            term_step_idx = em.int(3)
+    except sqlite3.Error:
+        pass
+    return tmb, term_reason, term_step_idx
+
+
+def _load_tmb_only(db_path: Path) -> Msg | None:
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        try:
+            row = conn.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+            return Msg(row[0]) if row and row[0] else None
+        except sqlite3.Error:
+            return None
+    finally:
+        conn.close()
+
+
+class ReportCache:
+    """In-memory incremental cache for persistent worker mode."""
+
+    MAX_CONVERSATIONS = 4
+    MAX_SUBAGENTS = 256
+
+    def __init__(self):
+        self.conversations: dict[str, dict] = {}
+        self.dir_lineage: dict[str, tuple[tuple[int, int, int, int], str, str, dict | None]] = {}
+        self.subagent_summaries: dict[str, tuple[tuple, dict]] = {}
+        self.catalogs: dict[str, tuple[tuple[int, int], dict]] = {}
+
+    def load_catalog(self, path_str: str | None) -> tuple[dict, tuple[int, int]]:
+        if not path_str:
+            return {}, (0, 0)
+        stamp = _file_stat(path_str)
+        cached = self.catalogs.get(path_str)
+        if cached is not None and cached[0] == stamp:
+            return cached[1], stamp
+        with open(path_str, encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.catalogs[path_str] = (stamp, data)
+        return data, stamp
+
+    def load_conversation(self, db_path: Path) -> tuple[list[Step], Msg | None, Msg | None, int, int, dict]:
+        key = str(db_path.resolve())
+        stamp = _db_stamp(db_path)
+        entry = self.conversations.get(key)
+        if entry is not None and entry["stamp"] == stamp:
+            # Refresh LRU position
+            self.conversations[key] = self.conversations.pop(key)
+            return (
+                entry["steps"],
+                entry["gen"],
+                entry["tmb"],
+                entry["term_reason"],
+                entry["term_step_idx"],
+                entry,
+            )
+
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            cnt_row = conn.execute("SELECT count(*), max(idx) FROM steps").fetchone()
+            total_count = int(cnt_row[0] or 0)
+            max_idx = cnt_row[1]
+
+            reused = False
+            if (
+                entry is not None
+                and total_count > 0
+                and entry["idxs"]
+                and total_count >= len(entry["idxs"])
+                and max_idx is not None
+                and max_idx >= entry["idxs"][-1]
+            ):
+                tail_pos = max(0, len(entry["idxs"]) - 2)
+                anchor_idx = entry["idxs"][tail_pos]
+                old_pending = sorted(i for i in entry["pending_idxs"] if i < anchor_idx)
+                if old_pending:
+                    placeholders = ",".join("?" for _ in old_pending)
+                    rows = conn.execute(
+                        f"SELECT idx, step_type, status, metadata, step_payload FROM steps "
+                        f"WHERE idx >= ? OR idx IN ({placeholders}) ORDER BY idx",
+                        [anchor_idx, *old_pending],
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT idx, step_type, status, metadata, step_payload FROM steps "
+                        "WHERE idx >= ? ORDER BY idx",
+                        (anchor_idx,),
+                    ).fetchall()
+
+                updated_old = [r for r in rows if r[0] < anchor_idx]
+                tail_rows = [r for r in rows if r[0] >= anchor_idx]
+                if tail_rows and tail_rows[0][0] == anchor_idx and len(tail_rows) == total_count - tail_pos:
+                    steps = entry["steps"]
+                    idxs = entry["idxs"]
+                    idx_to_pos = entry["idx_to_pos"]
+                    pending = entry["pending_idxs"]
+                    sum_main = entry["step_summaries_main"]
+                    sum_sub = entry["step_summaries_sub"]
+
+                    # Refresh previously in-flight historical steps
+                    seen_old: set[int] = set()
+                    for r in updated_old:
+                        r_idx = r[0]
+                        seen_old.add(r_idx)
+                        pos = idx_to_pos.get(r_idx)
+                        if pos is not None and pos < tail_pos:
+                            st = Step(pos, r[4] or b"", r[1], r[2], r[3])
+                            steps[pos] = st
+                            sum_main.pop(pos, None)
+                            sum_sub.pop(pos, None)
+                            if st.status in INFLIGHT_STEP_STATUSES:
+                                pending.add(r_idx)
+                            else:
+                                pending.discard(r_idx)
+                    for missing_idx in old_pending:
+                        if missing_idx not in seen_old:
+                            pending.discard(missing_idx)
+
+                    # Replace tail from tail_pos onward
+                    for old_pos in range(tail_pos, len(steps)):
+                        old_idx = idxs[old_pos]
+                        idx_to_pos.pop(old_idx, None)
+                        pending.discard(old_idx)
+                        sum_main.pop(old_pos, None)
+                        sum_sub.pop(old_pos, None)
+                    del steps[tail_pos:]
+                    del idxs[tail_pos:]
+
+                    for offset, r in enumerate(tail_rows):
+                        pos = tail_pos + offset
+                        r_idx = r[0]
+                        st = Step(pos, r[4] or b"", r[1], r[2], r[3])
+                        steps.append(st)
+                        idxs.append(r_idx)
+                        idx_to_pos[r_idx] = pos
+                        if st.status in INFLIGHT_STEP_STATUSES:
+                            pending.add(r_idx)
+                    reused = True
+
+            if not reused:
+                rows = conn.execute(
+                    "SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx"
+                ).fetchall()
+                steps = [Step(pos, r[4] or b"", r[1], r[2], r[3]) for pos, r in enumerate(rows)]
+                idxs = [r[0] for r in rows]
+                idx_to_pos = {r[0]: pos for pos, r in enumerate(rows)}
+                pending = {idxs[pos] for pos, st in enumerate(steps) if st.status in INFLIGHT_STEP_STATUSES}
+                entry = {
+                    "stamp": stamp,
+                    "steps": steps,
+                    "idxs": idxs,
+                    "idx_to_pos": idx_to_pos,
+                    "pending_idxs": pending,
+                    "step_summaries_main": {},
+                    "step_summaries_sub": {},
+                    "gen_sig": None,
+                    "gen": None,
+                    "tmb": None,
+                    "term_reason": 0,
+                    "term_step_idx": -1,
+                }
+
+            grow = conn.execute("SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
+            if grow and grow[1]:
+                gen_sig = (grow[0], len(grow[1]))
+                if entry["gen_sig"] != gen_sig:
+                    entry["gen_sig"] = gen_sig
+                    entry["gen"] = Msg(grow[1])
+            else:
+                entry["gen_sig"] = None
+                entry["gen"] = None
+
+            tmb, term_reason, term_step_idx = _read_meta_from_conn(conn)
+            entry["tmb"] = tmb
+            entry["term_reason"] = term_reason
+            entry["term_step_idx"] = term_step_idx
+            entry["stamp"] = stamp
+        finally:
+            conn.close()
+
+        self.conversations.pop(key, None)
+        self.conversations[key] = entry
+        while len(self.conversations) > self.MAX_CONVERSATIONS:
+            self.conversations.pop(next(iter(self.conversations)))
+        return entry["steps"], entry["gen"], entry["tmb"], entry["term_reason"], entry["term_step_idx"], entry
+
+
 def load(db_path: Path) -> tuple[list[Step], Msg | None]:
     uri = f"{db_path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
@@ -1005,27 +1241,10 @@ def load_meta(db_path: Path) -> tuple[Msg | None, int, int]:
     """Read trajectory_metadata_blob and latest executor_metadata termination info."""
     uri = f"{db_path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
-    tmb = None
-    term_reason = 0
-    term_step_idx = -1
     try:
-        try:
-            row = conn.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
-            if row and row[0]:
-                tmb = Msg(row[0])
-        except sqlite3.Error:
-            pass
-        try:
-            erow = conn.execute("SELECT data FROM executor_metadata ORDER BY idx DESC LIMIT 1").fetchone()
-            if erow and erow[0]:
-                em = Msg(erow[0])
-                term_reason = em.int(1)
-                term_step_idx = em.int(3)
-        except sqlite3.Error:
-            pass
+        return _read_meta_from_conn(conn)
     finally:
         conn.close()
-    return tmb, term_reason, term_step_idx
 
 
 def parse_trajectory_lineage(tmb: Msg | None, conv_id: str) -> dict:
@@ -1634,13 +1853,19 @@ def collect_activity_summary(
     term_step_idx: int,
     is_subagent: bool = False,
     max_recent: int = MAIN_RECENT_STEPS_MAX,
+    cached_summaries: dict[int, dict | None] | None = None,
 ) -> dict:
     start_ts, end_ts, duration = step_timestamps(steps, created_at)
     raw_summaries: list[dict] = []
     step_summaries: dict[int, dict | None] = {}
     has_reported = False
     for s in steps:
-        summary = summarize_step(s, is_subagent=is_subagent)
+        if cached_summaries is not None and s.pos in cached_summaries:
+            summary = cached_summaries[s.pos]
+        else:
+            summary = summarize_step(s, is_subagent=is_subagent)
+            if cached_summaries is not None:
+                cached_summaries[s.pos] = summary
         step_summaries[s.pos] = summary
         if summary is not None:
             raw_summaries.append(summary)
@@ -1755,11 +1980,24 @@ def collect_activity_summary(
 UUID_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"')
 
 
-def discover_subagents(conv_id: str, steps: list[Step], conv_dir: Path) -> list[dict]:
+def discover_subagents(
+    conv_id: str,
+    steps: list[Step],
+    conv_dir: Path,
+    cache: ReportCache | None = None,
+) -> list[dict]:
     found: dict[str, dict] = {}
     order = 0
 
     for step in steps:
+        if step.type != 127:
+            tc = step.md.msg(4)
+            if tc is not None:
+                tname = tc.str(2)
+                if tname and tname != "invoke_subagent":
+                    continue
+            elif step.generic_pb is None:
+                continue
         tool, args = extract_tool_call(step)
         if tool != "invoke_subagent" and step.type != 127:
             continue
@@ -1788,18 +2026,54 @@ def discover_subagents(conv_id: str, steps: list[Step], conv_dir: Path) -> list[
             order += 1
 
     if conv_dir.is_dir():
-        for other_db in sorted(conv_dir.glob("*.db"), key=lambda p: p.stat().st_mtime):
-            sub_id = other_db.stem
+        db_entries: list[tuple[int, str, Path, tuple[int, int]]] = []
+        wal_stats: dict[str, tuple[int, int]] = {}
+        try:
+            with os.scandir(conv_dir) as it:
+                for de in it:
+                    name = de.name
+                    if name.endswith(".db"):
+                        try:
+                            st = de.stat()
+                        except OSError:
+                            continue
+                        db_entries.append((st.st_mtime_ns, name[:-3], Path(de.path), (st.st_mtime_ns, st.st_size)))
+                    elif name.endswith(".db-wal"):
+                        try:
+                            st = de.stat()
+                        except OSError:
+                            continue
+                        wal_stats[name[:-7]] = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            db_entries = []
+
+        db_entries.sort(key=lambda item: item[0])
+        seen_keys: set[str] | None = set() if cache is not None else None
+        for _, sub_id, other_db, db_st in db_entries:
+            cache_key = str(other_db)
+            if seen_keys is not None:
+                seen_keys.add(cache_key)
             if sub_id == conv_id:
                 continue
-            tmb, _, _ = load_meta(other_db)
-            if tmb is None:
+            wal_st = wal_stats.get(sub_id, (0, 0))
+            stamp = (db_st[0], db_st[1], wal_st[0], wal_st[1])
+            cached = cache.dir_lineage.get(cache_key) if cache is not None else None
+            if cached is not None and cached[0] == stamp:
+                p_id, r_id, lineage = cached[1], cached[2], cached[3]
+            else:
+                tmb = _load_tmb_only(other_db)
+                if tmb is None:
+                    p_id, r_id, lineage = "", "", None
+                else:
+                    p_id = tmb.str(5)
+                    r_id = tmb.str(6)
+                    lineage = parse_trajectory_lineage(tmb, sub_id)
+                if cache is not None:
+                    cache.dir_lineage[cache_key] = (stamp, p_id, r_id, lineage)
+            if lineage is None:
                 continue
-            p_id = tmb.str(5)
-            r_id = tmb.str(6)
             if p_id != conv_id and r_id != conv_id:
                 continue
-            lineage = parse_trajectory_lineage(tmb, sub_id)
             sinfo = lineage["subagent_info"] or {}
             entry = found.get(sub_id)
             if entry is None:
@@ -1824,10 +2098,22 @@ def discover_subagents(conv_id: str, steps: list[Step], conv_dir: Path) -> list[
                 if lineage["created_at"]:
                     entry["created_at"] = lineage["created_at"]
 
+        if cache is not None and seen_keys is not None:
+            conv_prefix = str(conv_dir)
+            stale = [k for k in cache.dir_lineage if k.startswith(conv_prefix) and k not in seen_keys]
+            for k in stale:
+                cache.dir_lineage.pop(k, None)
+
     return sorted(found.values(), key=lambda x: (x["created_at"] or float("inf"), x["_order"]))
 
 
-def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
+def collect_subagent_summary(
+    meta: dict,
+    conv_dir: Path,
+    catalog: dict,
+    cache: ReportCache | None = None,
+    catalog_stamp: tuple[int, int] = (0, 0),
+) -> dict:
     sub_id = meta["conversation_id"]
     db_path = conv_dir / f"{sub_id}.db"
     if not db_path.is_file():
@@ -1866,8 +2152,28 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
             "recent_steps": [],
         }
 
-    steps, gen = load(db_path)
-    tmb, term_reason_code, term_step_idx = load_meta(db_path)
+    sub_cache_key = None
+    if cache is not None:
+        sub_cache_key = (
+            _db_stamp(db_path),
+            catalog_stamp,
+            meta["parent_conversation_id"],
+            meta["nesting_depth"],
+            meta["role"],
+            meta["type_name"],
+            meta["created_at"],
+        )
+        cached = cache.subagent_summaries.get(sub_id)
+        if cached is not None and cached[0] == sub_cache_key:
+            cache.subagent_summaries[sub_id] = cache.subagent_summaries.pop(sub_id)
+            return cached[1]
+
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    try:
+        steps, gen, tmb, term_reason_code, term_step_idx = _load_conn_bundle(conn)
+    finally:
+        conn.close()
     lineage = parse_trajectory_lineage(tmb, sub_id)
     sinfo = lineage["subagent_info"] or {}
     role = meta["role"] or sinfo.get("role") or ""
@@ -1894,7 +2200,7 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
         max_recent=SUBAGENT_RECENT_STEPS_MAX,
     )
 
-    return {
+    summary = {
         "conversation_id": sub_id,
         "parent_conversation_id": lineage["parent_conversation_id"] or meta["parent_conversation_id"],
         "nesting_depth": nesting_depth,
@@ -1928,6 +2234,12 @@ def collect_subagent_summary(meta: dict, conv_dir: Path, catalog: dict) -> dict:
         "current_action": activity["current_action"],
         "recent_steps": activity["recent_steps"],
     }
+    if cache is not None and sub_cache_key is not None:
+        cache.subagent_summaries.pop(sub_id, None)
+        cache.subagent_summaries[sub_id] = (sub_cache_key, summary)
+        while len(cache.subagent_summaries) > cache.MAX_SUBAGENTS:
+            cache.subagent_summaries.pop(next(iter(cache.subagent_summaries)))
+    return summary
 
 
 ACTIVE_SUBAGENT_STATES = ("running", "generating", "waiting_ttft", "compacting", "starting")
@@ -2035,6 +2347,155 @@ def request_budget(gen: Msg | None) -> int:
     return cwm.int(4, signed32=True) if cwm is not None else 0
 
 
+def build_report(
+    db_path: Path,
+    workspace: str | None = None,
+    limit_override: int = 0,
+    app_dir: str = "antigravity",
+    width: int = 100,
+    model_catalog_path: str | None = None,
+    cache: ReportCache | None = None,
+) -> tuple[dict, dict, str, list[tuple[str, int]], list[dict]]:
+    conv_id = db_path.stem
+    conv_entry = None
+    if cache is not None:
+        steps, gen, tmb, term_reason_code, term_step_idx, conv_entry = cache.load_conversation(db_path)
+    else:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            steps, gen, tmb, term_reason_code, term_step_idx = _load_conn_bundle(conn)
+        finally:
+            conn.close()
+    lineage = parse_trajectory_lineage(tmb, conv_id)
+
+    if cache is not None:
+        catalog, catalog_stamp = cache.load_catalog(model_catalog_path)
+    else:
+        catalog, catalog_stamp = {}, (0, 0)
+        if model_catalog_path:
+            with open(model_catalog_path, encoding="utf-8") as fh:
+                catalog = json.load(fh)
+
+    catalog_entry = catalog.get(model_id(gen)) or {}
+    limit = limit_override if limit_override > 0 else int(catalog_entry.get("maxTokens") or 0) or context_limit(gen)
+    st = collect_stats(steps, gen, limit)
+    cache_stats = collect_cache_stats(steps, gen)
+    output_stats = collect_output_stats(steps, gen)
+    model = catalog_entry.get("displayName") or model_name(gen)
+    system_files = detect_system_files(os.path.expanduser("~"), workspace, app_dir)
+    is_subagent = bool(lineage["parent_conversation_id"] or lineage["subagent_info"])
+    cached_summaries = (
+        (conv_entry["step_summaries_sub"] if is_subagent else conv_entry["step_summaries_main"])
+        if conv_entry is not None
+        else None
+    )
+    activity = collect_activity_summary(
+        steps,
+        gen,
+        lineage["created_at"],
+        term_reason_code,
+        term_step_idx,
+        is_subagent=is_subagent,
+        max_recent=MAIN_RECENT_STEPS_MAX,
+        cached_summaries=cached_summaries,
+    )
+
+    subagent_metas = discover_subagents(conv_id, steps, db_path.parent, cache=cache)
+    subagents = sort_subagents([
+        collect_subagent_summary(m, db_path.parent, catalog, cache=cache, catalog_stamp=catalog_stamp)
+        for m in subagent_metas
+    ])
+
+    req_budget = request_budget(gen)
+    budget_used = effective_budget_tokens(steps, gen, st)
+    payload = {
+        "conversation_id": conv_id,
+        "parent_conversation_id": lineage["parent_conversation_id"],
+        "root_conversation_id": lineage["root_conversation_id"],
+        "subagent_info": lineage["subagent_info"],
+        "model": model,
+        "state": activity["state"],
+        "termination_reason": activity["termination_reason"],
+        "term_step_idx": activity["term_step_idx"],
+        "has_reported": activity["has_reported"],
+        "has_inflight_step": activity["has_inflight_step"],
+        "last_step_is_compact_cmd": activity["last_step_is_compact_cmd"],
+        "last_step_at": activity["last_step_at"],
+        "step_count": activity["step_count"],
+        "observed_step_count": activity["observed_step_count"],
+        "duration_seconds": activity["duration_seconds"],
+        "current_step_idx": activity["current_step_idx"],
+        "current_step_started_at": activity["current_step_started_at"],
+        "current_action": activity["current_action"],
+        "recent_steps": activity["recent_steps"],
+        "heading": stats_heading(st),
+        "grid_segments": grid_segments(st),
+        "checkpoint_view": checkpoint_view(st),
+        "text": render(st, model, system_files, width, False, subagents),
+        "model_id": model_id(gen),
+        "request_budget_tokens": req_budget,
+        "budget_used_tokens": budget_used,
+        "budget_pct": round(pct(budget_used, req_budget), 1) if req_budget else 0.0,
+        "used_tokens": st["total"],
+        "limit_tokens": limit,
+        "used_pct": round(min(100.0, pct(st["total"], limit)), 1),
+        "free_tokens": limit - st["total"] if st["total"] < limit else 0,
+        "has_breakdown": st["has_breakdown"],
+        "compacted": st["compacted"],
+        "checkpoint_buffer": st["checkpoint"],
+        "cache_stats": cache_stats,
+        "output_stats": output_stats,
+        "categories": [
+            {"icon": icon, "name": name, "key": key, "tokens": st[key], "pct": round(pct(st[key], limit), 1)}
+            for icon, name, key, always in CATEGORIES
+            if always or st[key]
+        ],
+        "active_checkpoint": st["active_checkpoint"],
+        "checkpoints": st["checkpoints"],
+        "knowledge_files": [{"path": p, "tokens": t} for p, t in st["knowledge_files"]],
+        "artifact_files": [{"path": p, "tokens": t} for p, t in st["artifact_files"]],
+        "skill_files": [{"path": p, "tokens": t} for p, t in st["skill_files"]],
+        "system_files": [{"path": p} for p, _ in system_files],
+        "subagents": subagents,
+    }
+    return payload, st, model, system_files, subagents
+
+
+def run_worker():
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8", errors="replace")
+    cache = ReportCache()
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        req_id = None
+        try:
+            req = json.loads(line)
+            req_id = req.get("id")
+            db_str = req.get("db") or ""
+            if not db_str:
+                raise ValueError("Missing db path")
+            db_path = Path(db_str).expanduser()
+            if not db_path.is_file():
+                raise FileNotFoundError(f"Conversation database not found: {db_path}")
+            payload, _, _, _, _ = build_report(
+                db_path=db_path,
+                workspace=req.get("workspace") or None,
+                limit_override=int(req.get("limit") or 0),
+                app_dir=str(req.get("app_dir") or "antigravity"),
+                width=int(req.get("width") or 100),
+                model_catalog_path=req.get("model_catalog") or None,
+                cache=cache,
+            )
+            resp = {"id": req_id, "ok": True, "result": payload}
+        except Exception as exc:
+            resp = {"id": req_id, "ok": False, "error": str(exc)}
+        sys.stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -2047,13 +2508,17 @@ def main():
     parser.add_argument("--width", type=int, default=100, help="Terminal width used for the grid layout")
     parser.add_argument("--color", action="store_true", help="Color the grid segments with ANSI escapes")
     parser.add_argument("--json", action="store_true", help="Output JSON data")
+    parser.add_argument("--worker", action="store_true", help="Run persistent NDJSON worker loop on stdin/stdout")
     parser.add_argument("--model-catalog", help='JSON file of {"<model id>": {"maxTokens": n, "displayName": "..."}} '
                         "from the app's live model catalog; overrides the built-in limits and labels")
     args = parser.parse_args()
 
+    if args.worker:
+        run_worker()
+        return
+
     if args.db:
         db_path = Path(args.db).expanduser()
-        conv_id = db_path.stem
     else:
         gemini_env = os.environ.get("ANTIGRAVITY_GEMINI_DIR")
         gemini_dir = Path(gemini_env).expanduser() if gemini_env else Path.home() / ".gemini"
@@ -2068,88 +2533,18 @@ def main():
     if not db_path.is_file():
         raise SystemExit(f"Conversation database not found: {db_path}")
 
-    steps, gen = load(db_path)
-    tmb, term_reason_code, term_step_idx = load_meta(db_path)
-    lineage = parse_trajectory_lineage(tmb, conv_id)
-
-    catalog = {}
-    if args.model_catalog:
-        with open(args.model_catalog, encoding="utf-8") as fh:
-            catalog = json.load(fh)
-    catalog_entry = catalog.get(model_id(gen)) or {}
-    limit = args.limit if args.limit > 0 else int(catalog_entry.get("maxTokens") or 0) or context_limit(gen)
-    st = collect_stats(steps, gen, limit)
-    cache_stats = collect_cache_stats(steps, gen)
-    output_stats = collect_output_stats(steps, gen)
-    model = catalog_entry.get("displayName") or model_name(gen)
-    system_files = detect_system_files(os.path.expanduser("~"), args.workspace, args.app_dir)
-    is_subagent = bool(lineage["parent_conversation_id"] or lineage["subagent_info"])
-    activity = collect_activity_summary(
-        steps,
-        gen,
-        lineage["created_at"],
-        term_reason_code,
-        term_step_idx,
-        is_subagent=is_subagent,
-        max_recent=MAIN_RECENT_STEPS_MAX,
+    payload, st, model, system_files, subagents = build_report(
+        db_path=db_path,
+        workspace=args.workspace,
+        limit_override=args.limit,
+        app_dir=args.app_dir,
+        width=args.width,
+        model_catalog_path=args.model_catalog,
+        cache=None,
     )
 
-    subagent_metas = discover_subagents(conv_id, steps, db_path.parent)
-    subagents = sort_subagents([collect_subagent_summary(m, db_path.parent, catalog) for m in subagent_metas])
-
     if args.json:
-        req_budget = request_budget(gen)
-        budget_used = effective_budget_tokens(steps, gen, st)
-        print(json.dumps({
-            "conversation_id": conv_id,
-            "parent_conversation_id": lineage["parent_conversation_id"],
-            "root_conversation_id": lineage["root_conversation_id"],
-            "subagent_info": lineage["subagent_info"],
-            "model": model,
-            "state": activity["state"],
-            "termination_reason": activity["termination_reason"],
-            "term_step_idx": activity["term_step_idx"],
-            "has_reported": activity["has_reported"],
-            "has_inflight_step": activity["has_inflight_step"],
-            "last_step_is_compact_cmd": activity["last_step_is_compact_cmd"],
-            "last_step_at": activity["last_step_at"],
-            "step_count": activity["step_count"],
-            "observed_step_count": activity["observed_step_count"],
-            "duration_seconds": activity["duration_seconds"],
-            "current_step_idx": activity["current_step_idx"],
-            "current_step_started_at": activity["current_step_started_at"],
-            "current_action": activity["current_action"],
-            "recent_steps": activity["recent_steps"],
-            "heading": stats_heading(st),
-            "grid_segments": grid_segments(st),
-            "checkpoint_view": checkpoint_view(st),
-            "text": render(st, model, system_files, args.width, False, subagents),
-            "model_id": model_id(gen),
-            "request_budget_tokens": req_budget,
-            "budget_used_tokens": budget_used,
-            "budget_pct": round(pct(budget_used, req_budget), 1) if req_budget else 0.0,
-            "used_tokens": st["total"],
-            "limit_tokens": limit,
-            "used_pct": round(min(100.0, pct(st["total"], limit)), 1),
-            "free_tokens": limit - st["total"] if st["total"] < limit else 0,
-            "has_breakdown": st["has_breakdown"],
-            "compacted": st["compacted"],
-            "checkpoint_buffer": st["checkpoint"],
-            "cache_stats": cache_stats,
-            "output_stats": output_stats,
-            "categories": [
-                {"icon": icon, "name": name, "key": key, "tokens": st[key], "pct": round(pct(st[key], limit), 1)}
-                for icon, name, key, always in CATEGORIES
-                if always or st[key]
-            ],
-            "active_checkpoint": st["active_checkpoint"],
-            "checkpoints": st["checkpoints"],
-            "knowledge_files": [{"path": p, "tokens": t} for p, t in st["knowledge_files"]],
-            "artifact_files": [{"path": p, "tokens": t} for p, t in st["artifact_files"]],
-            "skill_files": [{"path": p, "tokens": t} for p, t in st["skill_files"]],
-            "system_files": [{"path": p} for p, _ in system_files],
-            "subagents": subagents,
-        }, indent=2))
+        print(json.dumps(payload, indent=2))
         return
 
     print(render(st, model, system_files, args.width, args.color, subagents))

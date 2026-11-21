@@ -859,7 +859,7 @@ function subagentCacheSignatures(activeId, liveSummaries, cachedSubagents) {
   return { dbSig: dbParts.join(';'), liveSig: liveParts.join(';') };
 }
 
-const ACTIVE_SUBAGENT_STATES = new Set(['running', 'generating', 'waiting_ttft', 'compacting', 'starting']);
+const ACTIVE_SUBAGENT_STATES = new Set(['running', 'generating', 'waiting_ttft', 'retrying', 'preparing', 'compacting', 'starting']);
 const inflightStartMap = new Map();
 
 function clearInflightStarts(convId) {
@@ -868,6 +868,14 @@ function clearInflightStarts(convId) {
   for (const k of inflightStartMap.keys()) {
     if (k.startsWith(prefix)) inflightStartMap.delete(k);
   }
+}
+
+function setInflightStart(key, val) {
+  if (inflightStartMap.size > 200) {
+    const oldest = inflightStartMap.keys().next().value;
+    if (oldest) inflightStartMap.delete(oldest);
+  }
+  inflightStartMap.set(key, val);
 }
 
 export function applyLiveAgentState(target, live, isSubagent = false, maxRecent = isSubagent ? 6 : 24) {
@@ -896,6 +904,10 @@ export function applyLiveAgentState(target, live, isSubagent = false, maxRecent 
       }
     }
 
+    if (target.state === 'retrying') {
+      return;
+    }
+
     if (dbSteps === 0 && liveSteps === 0) {
       target.state = 'starting';
       target.current_action = 'Initializing…';
@@ -906,27 +918,27 @@ export function applyLiveAgentState(target, live, isSubagent = false, maxRecent 
     const budgetUsed = Number(target.budget_used_tokens) || 0;
     const isAutoCompact = reqBudget > 0 && budgetUsed >= reqBudget;
     const isCompacting = Boolean(target.last_step_is_compact_cmd || isAutoCompact);
-    const nextIdx = Math.max(dbSteps, liveSteps > dbSteps ? liveSteps - 1 : dbSteps);
-    if (nextIdx + 1 > (Number(target.step_count) || 0)) {
+    const isPreparing = !isCompacting && liveSteps > 0 && liveSteps <= dbSteps;
+    const nextIdx = isPreparing ? dbSteps : Math.max(dbSteps, liveSteps > dbSteps ? liveSteps - 1 : dbSteps);
+    if (!isPreparing && nextIdx + 1 > (Number(target.step_count) || 0)) {
       target.step_count = nextIdx + 1;
     }
 
     const nowSec = Math.round(Date.now() / 10) / 100;
-    const startKey = `${convId}:${nextIdx}:${isCompacting ? 'compact' : 'ttft'}`;
+    const prepKey = `${convId}:${dbSteps}:prep`;
+    const startKey = `${convId}:${nextIdx}:${isCompacting ? 'compact' : (isPreparing ? 'prep' : 'ttft')}`;
     const prevTurnEndedAtTail = Number.isInteger(target.term_step_idx) && target.term_step_idx >= dbSteps - 1;
     const lastAt = Number(target.last_step_at) || 0;
+    const sawPrep = !isPreparing && !isCompacting && inflightStartMap.has(prepKey);
     let startedAt;
-    if (!prevTurnEndedAtTail && !target.has_inflight_step && lastAt > 0 && nowSec - lastAt >= 0 && nowSec - lastAt < 300) {
+    if (!sawPrep && !prevTurnEndedAtTail && !target.has_inflight_step && lastAt > 0 && nowSec - lastAt >= 0 && nowSec - lastAt < 300) {
       startedAt = lastAt;
+      if (isPreparing) setInflightStart(prepKey, startedAt);
     } else {
       startedAt = inflightStartMap.get(startKey);
       if (!startedAt) {
-        if (inflightStartMap.size > 200) {
-          const oldest = inflightStartMap.keys().next().value;
-          if (oldest) inflightStartMap.delete(oldest);
-        }
         startedAt = nowSec;
-        inflightStartMap.set(startKey, startedAt);
+        setInflightStart(startKey, startedAt);
       }
     }
 
@@ -958,7 +970,34 @@ export function applyLiveAgentState(target, live, isSubagent = false, maxRecent 
         duration_seconds: null,
         started_at: startedAt,
       };
+    } else if (isPreparing) {
+      label = 'Preparing next request…';
+      target.state = 'preparing';
+      synthetic = {
+        idx: nextIdx,
+        end_idx: nextIdx,
+        kind: 'prep',
+        phase: 'preparing',
+        status: 'preparing',
+        tool: 'prep',
+        label,
+        detail: '',
+        has_usage: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        thinking_tokens: 0,
+        response_tokens: 0,
+        cache_read_tokens: 0,
+        ttft_seconds: null,
+        duration_seconds: null,
+        prep_seconds: null,
+        started_at: startedAt,
+      };
     } else {
+      const prepStart = sawPrep ? inflightStartMap.get(prepKey) : 0;
+      const livePrepSec = prepStart > 0 && startedAt >= prepStart
+        ? Math.round((startedAt - prepStart) * 100) / 100
+        : null;
       label = 'Waiting for first token…';
       target.state = 'waiting_ttft';
       synthetic = {
@@ -978,6 +1017,7 @@ export function applyLiveAgentState(target, live, isSubagent = false, maxRecent 
         cache_read_tokens: 0,
         ttft_seconds: null,
         duration_seconds: null,
+        prep_seconds: livePrepSec,
         started_at: startedAt,
       };
     }
@@ -1005,13 +1045,16 @@ export function applyLiveAgentState(target, live, isSubagent = false, maxRecent 
       if (tail && ACTIVE_SUBAGENT_STATES.has(tail.status)) {
         const prevStatus = tail.status;
         const prevLabel = tail.label;
-        tail.status = 'done';
-        tail.phase = 'done';
+        const isErrClose = prevStatus === 'retrying' && term.endsWith('ERROR');
+        tail.status = isErrClose ? 'error' : 'done';
+        tail.phase = isErrClose ? 'error' : 'done';
         delete tail.active_tool_started_at;
         if (prevStatus === 'compacting' && typeof tail.label === 'string') {
           tail.label = tail.label.replace(/^Compacting context…/, 'Compacted context');
         } else if (prevStatus === 'waiting_ttft' && tail.label === 'Waiting for first token…') {
           tail.label = 'Model response';
+        } else if (prevStatus === 'preparing' && tail.label === 'Preparing next request…') {
+          tail.label = 'Prepared request';
         }
         if (target.current_action === prevLabel && tail.label !== prevLabel) {
           target.current_action = tail.label;

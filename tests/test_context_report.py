@@ -141,9 +141,27 @@ def tool_call(args: str) -> bytes:
     return f(4, m(f(2, "tool"), f(3, args)))
 
 
+def ts_pb(sec: float) -> bytes:
+    whole = int(sec)
+    nanos = int(round((sec - whole) * 1_000_000_000))
+    return m(f(1, whole), f(2, nanos)) if nanos else f(1, whole)
+
+
+def error_msg(msg: str, title: str = "", terminal: bool = False) -> bytes:
+    err_parts = []
+    if title:
+        err_parts.append(f(1, title))
+    if msg:
+        err_parts.append(f(2, msg))
+    parts = [f(3, m(*err_parts))]
+    if terminal:
+        parts.append(f(5, 1))
+    return m(*parts)
+
+
 # Step types and payload fields used below.
-USER_INPUT, PLANNER_RESPONSE, CHECKPOINT, FINISH, VIEW_FILE, CODE_ACTION, GENERIC = 14, 15, 23, 2, 8, 5, 132
-P_USER, P_PLANNER, P_CHECKPOINT, P_VIEW_FILE, P_CODE_ACTION = 19, 20, 30, 14, 10
+USER_INPUT, PLANNER_RESPONSE, ERROR_MESSAGE, CHECKPOINT, FINISH, VIEW_FILE, CODE_ACTION, GENERIC = 14, 15, 17, 23, 2, 8, 5, 132
+P_USER, P_PLANNER, P_ERROR, P_CHECKPOINT, P_VIEW_FILE, P_CODE_ACTION = 19, 20, 24, 30, 14, 10
 
 
 class ReportTest(unittest.TestCase):
@@ -967,6 +985,160 @@ class ReportTest(unittest.TestCase):
         )
         node_out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_worker], text=True))
         self.assertEqual(node_out, {"a": 2, "b": 2, "c": 2})
+
+    def test_retrying_and_terminal_error_steps(self):
+        # 1. Trailing transient ERROR_MESSAGE steps -> live retrying state (not overwritten by waiting_ttft)
+        self.db.step(USER_INPUT, metadata=f(1, ts_pb(4000.0)), payload_field=P_USER, payload=user_input("hi"))
+        self.db.step(
+            ERROR_MESSAGE,
+            metadata=m(f(1, ts_pb(4012.0)), f(8, ts_pb(4012.0))),
+            payload_field=P_ERROR,
+            payload=error_msg('API error (attempt 1): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1": EOF'),
+        )
+        self.db.step(
+            ERROR_MESSAGE,
+            metadata=m(f(1, ts_pb(4020.0)), f(8, ts_pb(4020.0))),
+            payload_field=P_ERROR,
+            payload=error_msg("API error (attempt 2): UNAVAILABLE (code 503): overload"),
+        )
+        r_retry = self.report()
+        self.assertEqual(r_retry["state"], "retrying")
+        self.assertEqual(r_retry["current_step_started_at"], 4012.0)
+        self.assertIn("Retrying (attempt 3)", r_retry["current_action"])
+        self.assertIn("UNAVAILABLE (code 503)", r_retry["current_action"])
+        tail = r_retry["recent_steps"][-1]
+        self.assertEqual(tail["kind"], "retry")
+        self.assertEqual(tail["status"], "retrying")
+        self.assertEqual(tail["retry_count"], 2)
+        self.assertEqual(tail["started_at"], 4012.0)
+
+        # main.mjs keeps retrying intact while running and closes to error on IDLE+ERROR
+        main_mjs = SCRIPT.parent / "main.mjs"
+        js_retry = (
+            f"import {{ applyLiveAgentState }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const liveRun = {json.dumps(r_retry)};\n"
+            f"applyLiveAgentState(liveRun, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 4 }});\n"
+            f"const liveErr = {json.dumps(r_retry)};\n"
+            f"applyLiveAgentState(liveErr, {{ status: 'CASCADE_RUN_STATUS_IDLE', latestExecutorTerminationReason: 'EXECUTOR_TERMINATION_REASON_ERROR' }});\n"
+            f"console.log(JSON.stringify({{ liveRun, liveErr }}));\n"
+        )
+        synced = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_retry], text=True))
+        self.assertEqual(synced["liveRun"]["state"], "retrying")
+        self.assertEqual(len(synced["liveRun"]["recent_steps"]), 1)
+        self.assertEqual(synced["liveErr"]["state"], "error")
+        self.assertEqual(synced["liveErr"]["recent_steps"][-1]["status"], "error")
+
+        # 2. In-flight PLANNER_RESPONSE after retries stays retrying until first token, then preserves retry stats
+        db2_path = self.home / "retry_recover.db"
+        db2 = ConversationDB(db2_path)
+        db2.step(USER_INPUT, metadata=f(1, ts_pb(4100.0)), payload_field=P_USER, payload=user_input("go"))
+        db2.step(
+            ERROR_MESSAGE,
+            metadata=m(f(1, ts_pb(4110.0)), f(8, ts_pb(4110.0))),
+            payload_field=P_ERROR,
+            payload=error_msg("API error (attempt 1): request failed: timeout"),
+        )
+        db2.step(
+            PLANNER_RESPONSE,
+            metadata=f(1, ts_pb(4125.5)),
+            payload_field=P_PLANNER,
+            payload=b"",
+            status=8,  # GENERATING before first token
+        )
+        db2.close()
+        r_inflight, *_ = context_report.build_report(db2_path)
+        self.assertEqual(r_inflight["state"], "retrying")
+        self.assertEqual(r_inflight["recent_steps"][-1]["phase"], "retrying")
+        self.assertEqual(r_inflight["recent_steps"][-1]["retry_count"], 1)
+        self.assertEqual(r_inflight["recent_steps"][-1]["retry_seconds"], 25.5)
+        self.assertIsNone(r_inflight["recent_steps"][-1]["prep_seconds"])
+
+        # After completion, retry_count/retry_seconds stay attached on the LLM turn
+        conn = sqlite3.connect(db2_path)
+        done_md = m(f(1, ts_pb(4125.5)), f(6, ts_pb(4128.0)), f(7, ts_pb(4130.0)), f(8, ts_pb(4130.0)), f(9, usage(500, 40)))
+        done_pb = m(f(1, PLANNER_RESPONSE), f(4, 3), f(5, done_md), f(P_PLANNER, planner("Recovered")))
+        conn.execute("UPDATE steps SET status=3, metadata=?, step_payload=? WHERE idx=2", (done_md, done_pb))
+        conn.commit()
+        conn.close()
+        r_done, *_ = context_report.build_report(db2_path)
+        st_done = r_done["recent_steps"][-1]
+        self.assertEqual(st_done["status"], "done")
+        self.assertEqual(st_done["retry_count"], 1)
+        self.assertEqual(st_done["retry_seconds"], 25.5)
+        self.assertEqual(st_done["ttft_seconds"], 2.5)
+        self.assertIsNone(st_done["prep_seconds"])
+
+        # 3. Terminal ERROR_MESSAGE (p24.f5=1) reports error, never retrying
+        db3_path = self.home / "terminal_err.db"
+        db3 = ConversationDB(db3_path)
+        db3.step(USER_INPUT, metadata=f(1, ts_pb(4200.0)), payload_field=P_USER, payload=user_input("go"))
+        db3.step(
+            ERROR_MESSAGE,
+            metadata=m(f(1, ts_pb(4202.0)), f(8, ts_pb(4202.0))),
+            payload_field=P_ERROR,
+            payload=error_msg("FAILED_PRECONDITION (code 400): bad request", title="Agent execution terminated due to error.", terminal=True),
+        )
+        db3.close()
+        r_term, *_ = context_report.build_report(db3_path)
+        self.assertEqual(r_term["state"], "error")
+        self.assertEqual(r_term["recent_steps"], [])
+
+    def test_prep_gap_and_live_preparing_transition(self):
+        # 1. Historical prep_seconds measured from USER_INPUT and from MAX md.8 across parallel tools
+        self.db.step(USER_INPUT, metadata=f(1, ts_pb(5000.0)), payload_field=P_USER, payload=user_input("inspect"))
+        self.db.step(
+            PLANNER_RESPONSE,
+            metadata=m(f(1, ts_pb(5000.35)), f(6, ts_pb(5004.35)), f(7, ts_pb(5006.35)), f(8, ts_pb(5006.35)), f(9, usage(1000, 80))),
+            payload_field=P_PLANNER,
+            payload=planner("Reading two files"),
+        )
+        # Parallel tools finishing out of index order (idx 2 finishes at 5010.8, idx 3 finishes at 5010.2)
+        self.db.step(
+            GENERIC,
+            metadata=m(f(1, ts_pb(5006.4)), f(7, ts_pb(5006.5)), f(8, ts_pb(5010.8)), f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": "/repo/a.py"}))))),
+        )
+        self.db.step(
+            GENERIC,
+            metadata=m(f(1, ts_pb(5006.4)), f(7, ts_pb(5006.5)), f(8, ts_pb(5010.2)), f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": "/repo/b.py"}))))),
+        )
+        self.db.step(
+            PLANNER_RESPONSE,
+            metadata=m(f(1, ts_pb(5011.45)), f(6, ts_pb(5014.45)), f(7, ts_pb(5016.0)), f(8, ts_pb(5016.0)), f(9, usage(1200, 90))),
+            payload_field=P_PLANNER,
+            payload=planner("Done"),
+        )
+        r = self.report()
+        self.assertEqual(len(r["recent_steps"]), 2)
+        self.assertEqual(r["recent_steps"][0]["prep_seconds"], 0.35)
+        self.assertEqual(r["recent_steps"][0]["ttft_seconds"], 4.0)
+        self.assertEqual(r["recent_steps"][1]["prep_seconds"], 0.65)
+        self.assertEqual(r["recent_steps"][1]["ttft_seconds"], 3.0)
+
+        # 2. Live preparing (liveSteps <= dbSteps) -> waiting_ttft (liveSteps > dbSteps) via applyLiveAgentState
+        main_mjs = SCRIPT.parent / "main.mjs"
+        js_prep = (
+            f"import {{ applyLiveAgentState }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const base = {{ conversation_id: 'prep-conv', step_count: 4, has_inflight_step: false, term_step_idx: -1, last_step_at: Math.floor(Date.now()/1000) - 1, recent_steps: [] }};\n"
+            f"const s1 = structuredClone(base);\n"
+            f"applyLiveAgentState(s1, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 4 }});\n"
+            f"const s2 = structuredClone(base);\n"
+            f"applyLiveAgentState(s2, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 5 }});\n"
+            f"const sIdle = structuredClone(s1);\n"
+            f"applyLiveAgentState(sIdle, {{ status: 'CASCADE_RUN_STATUS_IDLE' }});\n"
+            f"console.log(JSON.stringify({{ s1, s2, sIdle }}));\n"
+        )
+        out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_prep], text=True))
+        self.assertEqual(out["s1"]["state"], "preparing")
+        self.assertEqual(out["s1"]["step_count"], 4)
+        self.assertEqual(out["s1"]["recent_steps"][-1]["kind"], "prep")
+        self.assertEqual(out["s1"]["recent_steps"][-1]["phase"], "preparing")
+        self.assertEqual(out["s2"]["state"], "waiting_ttft")
+        self.assertEqual(out["s2"]["step_count"], 5)
+        self.assertEqual(out["s2"]["recent_steps"][-1]["phase"], "waiting_ttft")
+        self.assertIsNotNone(out["s2"]["recent_steps"][-1]["prep_seconds"])
+        self.assertGreaterEqual(out["s2"]["recent_steps"][-1]["prep_seconds"], 0.5)
+        self.assertEqual(out["sIdle"]["state"], "idle")
+        self.assertEqual(out["sIdle"]["recent_steps"][-1]["status"], "done")
 
 
 class FormatTest(unittest.TestCase):

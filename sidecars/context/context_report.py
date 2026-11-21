@@ -93,6 +93,7 @@ class Msg:
 STEP_VIEW_FILE = 14
 STEP_USER_INPUT = 19
 STEP_PLANNER_RESPONSE = 20
+STEP_ERROR_MESSAGE = 24
 STEP_CHECKPOINT = 30
 STEP_CODE_ACTION = 10
 
@@ -1539,7 +1540,46 @@ def summarize_step(step: Step, is_subagent: bool = False) -> dict | None:
 MAIN_RECENT_STEPS_MAX = 24
 SUBAGENT_RECENT_STEPS_MAX = 6
 USER_REQ_RE = re.compile(r"<USER_REQUEST>(.*?)</USER_REQUEST>", re.DOTALL)
+RETRY_ATTEMPT_RE = re.compile(r"\(attempt\s+(\d+)\)", re.IGNORECASE)
+API_ERR_PREFIX_RE = re.compile(r"^API error(?:\s*\(attempt\s+\d+\))?\s*:\s*", re.IGNORECASE)
+QUOTED_URL_RE = re.compile(r'\b(?:Post|Get|Put|Delete|Patch|Head)\s+"https?://[^"]+"(?:\s*:\s*)?')
 INFLIGHT_STEP_STATUSES = (STATUS_PENDING, STATUS_RUNNING, STATUS_GENERATING, STATUS_WAITING)
+
+
+def _clean_retry_reason(title: str, msg: str) -> str:
+    raw = _first_clean_line(msg)
+    if raw:
+        raw = API_ERR_PREFIX_RE.sub("", raw).strip()
+        raw = QUOTED_URL_RE.sub("", raw).strip()
+        raw = raw.rstrip(": ").strip()
+    if not raw:
+        raw = _first_clean_line(title)
+    return truncate_text(raw, 80) if raw else ""
+
+
+def _parse_error_step(step: Step) -> dict | None:
+    if step.type != 17 and step.payload(STEP_ERROR_MESSAGE) is None:
+        return None
+    em = step.payload(STEP_ERROR_MESSAGE)
+    err = em.msg(3) if em is not None else None
+    title = (err.str(1) if err is not None else "").strip()
+    msg = (err.str(2) if err is not None else "").strip()
+    is_terminal = bool((em is not None and em.int(5) == 1) or title.lower().startswith("agent execution terminated"))
+    m_att = RETRY_ATTEMPT_RE.search(msg)
+    attempt = int(m_att.group(1)) if m_att else None
+    return {
+        "idx": step.pos,
+        "ts": _step_last_timestamp(step),
+        "is_terminal": is_terminal,
+        "attempt": attempt,
+        "title": title,
+        "reason": _clean_retry_reason(title, msg),
+    }
+
+
+def _retry_label(attempt: int, reason: str) -> str:
+    prefix = f"Retrying (attempt {attempt})" if attempt > 0 else "Retrying"
+    return f"{prefix}: {truncate_text(reason, 40)}" if reason else f"{prefix}…"
 
 
 def _is_compact_user_input(step: Step) -> bool:
@@ -1627,14 +1667,23 @@ def _finalize_llm_entry(entry: dict) -> dict:
     resp_line: str = entry.pop("_resp_line", "")
     think_line: str = entry.pop("_think_line", "")
     in_flight: bool = entry.pop("_in_flight", False)
+    retry_attempt: int = entry.pop("_retry_attempt", 0)
 
     if in_flight and not tools:
         has_first_token = (entry.get("ttft_seconds") is not None) or bool(resp_line or think_line)
         if not has_first_token:
-            entry["status"] = "waiting_ttft"
-            entry["phase"] = "waiting_ttft"
-            entry["label"] = "Waiting for first token…"
-            entry["detail"] = ""
+            if entry.get("retry_count", 0) > 0:
+                reason = entry.get("retry_reason") or ""
+                attempt = retry_attempt or (entry["retry_count"] + 1)
+                entry["status"] = "retrying"
+                entry["phase"] = "retrying"
+                entry["label"] = _retry_label(attempt, reason)
+                entry["detail"] = truncate_text(reason, 120)
+            else:
+                entry["status"] = "waiting_ttft"
+                entry["phase"] = "waiting_ttft"
+                entry["label"] = "Waiting for first token…"
+                entry["detail"] = ""
         elif think_line and not resp_line:
             entry["status"] = "generating"
             entry["phase"] = "thinking"
@@ -1695,14 +1744,28 @@ def aggregate_observed_steps(
     active_llm: dict | None = None
     last_pr_entry: dict | None = None
     prev_pr_sig = (0, 0, 0)
+    prev_ready_ts = 0.0
+    pending_retries: list[dict] = []
+    pre_retry_ready_ts = 0.0
 
     for step in steps:
         if step.type == 14 or step.payload(STEP_USER_INPUT) is not None:
             active_llm = None
+            pending_retries.clear()
+            pre_retry_ready_ts = 0.0
+            ts = _step_last_timestamp(step)
+            prev_ready_ts = ts if ts > 0.0 else 0.0
             continue
 
         if step.type == 23 or step.payload(STEP_CHECKPOINT) is not None:
             active_llm = None
+            pending_retries.clear()
+            pre_retry_ready_ts = 0.0
+            if step.status not in INFLIGHT_STEP_STATUSES:
+                ts = _step_last_timestamp(step)
+                prev_ready_ts = ts if ts > 0.0 else 0.0
+            else:
+                prev_ready_ts = 0.0
             ck_sum = (
                 step_summaries[step.pos]
                 if (step_summaries is not None and step.pos in step_summaries)
@@ -1722,6 +1785,19 @@ def aggregate_observed_steps(
                 })
             continue
 
+        err_info = _parse_error_step(step)
+        if err_info is not None:
+            if err_info["is_terminal"] or (term_step_idx >= 0 and term_step_idx >= step.pos):
+                pending_retries.clear()
+                pre_retry_ready_ts = 0.0
+                prev_ready_ts = 0.0
+            else:
+                if not pending_retries:
+                    pre_retry_ready_ts = prev_ready_ts
+                pending_retries.append(err_info)
+                prev_ready_ts = 0.0
+            continue
+
         if step.type == 15 or step.payload(STEP_PLANNER_RESPONSE) is not None:
             if last_pr_entry is not None and last_pr_entry["has_usage"]:
                 prev_pr_sig = (
@@ -1734,6 +1810,25 @@ def aggregate_observed_steps(
             think_line = _first_clean_line(pr.str(8) if pr is not None else "")
             in_flight = step.status in INFLIGHT_STEP_STATUSES
             status_name = "generating" if in_flight else STEP_STATUS_NAMES.get(step.status, "done")
+            t_create = pb_seconds(step.md.msg(1))
+            extra_md_retries = max(0, len(step.md.msgs(28)) - 1)
+            retry_count = len(pending_retries) + extra_md_retries
+            prep_seconds: float | None = None
+            retry_seconds: float | None = None
+            retry_reason = ""
+            retry_attempt = 0
+            if retry_count > 0:
+                retry_reason = pending_retries[-1]["reason"] if pending_retries else ""
+                last_att = pending_retries[-1]["attempt"] if pending_retries else None
+                retry_attempt = max(retry_count + 1, (last_att + 1) if last_att else (retry_count + 1))
+                retry_base_ts = pre_retry_ready_ts or (pending_retries[0]["ts"] if pending_retries else 0.0)
+                if t_create > 0.0 and retry_base_ts > 0.0 and t_create >= retry_base_ts:
+                    retry_seconds = round(t_create - retry_base_ts, 2)
+            elif t_create > 0.0 and prev_ready_ts > 0.0 and t_create >= prev_ready_ts:
+                prep_seconds = round(t_create - prev_ready_ts, 2)
+            pending_retries.clear()
+            pre_retry_ready_ts = 0.0
+            prev_ready_ts = 0.0
             entry = {
                 "idx": step.pos,
                 "end_idx": step.pos,
@@ -1743,15 +1838,26 @@ def aggregate_observed_steps(
                 "tool": "response",
                 "label": "",
                 "detail": "",
+                "prep_seconds": prep_seconds,
+                "retry_count": retry_count,
+                "retry_seconds": retry_seconds,
+                "retry_reason": retry_reason,
                 "_tools": [],
                 "_resp_line": resp_line,
                 "_think_line": think_line,
                 "_in_flight": in_flight,
+                "_retry_attempt": retry_attempt,
                 **_extract_step_metrics(step),
             }
             entries.append(entry)
             active_llm = entry
             last_pr_entry = entry
+            continue
+
+        if step.type == 101:  # SYSTEM_MESSAGE (e.g. subagent notification / timer wakeup)
+            ts = _step_last_timestamp(step)
+            if ts > prev_ready_ts:
+                prev_ready_ts = ts
             continue
 
         tsum = (
@@ -1761,6 +1867,16 @@ def aggregate_observed_steps(
         )
         if tsum is None:
             continue
+        pending_retries.clear()
+        pre_retry_ready_ts = 0.0
+        if step.status not in INFLIGHT_STEP_STATUSES:
+            ts = _step_last_timestamp(step)
+            if ts > prev_ready_ts:
+                prev_ready_ts = ts
+        elif _is_detached_background_step(step):
+            t_done = pb_seconds(step.md.msg(8)) or pb_seconds(step.md.msg(7))
+            if t_done > prev_ready_ts:
+                prev_ready_ts = t_done
         if active_llm is not None:
             active_llm["_tools"].append(tsum)
             active_llm["end_idx"] = step.pos
@@ -1769,7 +1885,7 @@ def aggregate_observed_steps(
                 t_start = _step_start_timestamp(step)
                 if t_start > 0.0:
                     active_llm["active_tool_started_at"] = round(t_start, 2)
-                if active_llm["status"] in ("done", "generating", "waiting_ttft"):
+                if active_llm["status"] in ("done", "generating", "waiting_ttft", "retrying"):
                     active_llm["status"] = "running"
             elif t_status == "error":
                 active_llm["status"] = "error"
@@ -1796,6 +1912,35 @@ def aggregate_observed_steps(
                 "duration_seconds": None,
                 "started_at": round(t_start, 2) if t_start > 0.0 else None,
             })
+
+    if pending_retries and (term_step_idx < 0 or term_step_idx < pending_retries[-1]["idx"]):
+        last_r = pending_retries[-1]
+        retry_count = len(pending_retries)
+        next_att = max(retry_count + 1, (last_r["attempt"] + 1) if last_r["attempt"] else (retry_count + 1))
+        retry_started_ts = pending_retries[0]["ts"] or last_r["ts"]
+        entries.append({
+            "idx": last_r["idx"],
+            "end_idx": last_r["idx"],
+            "kind": "retry",
+            "phase": "retrying",
+            "status": "retrying",
+            "tool": "retry",
+            "label": _retry_label(next_att, last_r["reason"]),
+            "detail": truncate_text(last_r["reason"], 120),
+            "has_usage": False,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "response_tokens": 0,
+            "cache_read_tokens": 0,
+            "ttft_seconds": None,
+            "duration_seconds": None,
+            "prep_seconds": None,
+            "retry_count": retry_count,
+            "retry_seconds": None,
+            "retry_reason": last_r["reason"],
+            "started_at": round(retry_started_ts, 2) if retry_started_ts > 0.0 else None,
+        })
 
     if last_pr_entry is not None and not last_pr_entry["_in_flight"] and gen is not None:
         chat = gen.msg(1)
@@ -1827,7 +1972,7 @@ def aggregate_observed_steps(
                 last_pr_entry["ttft_seconds"] = round(g_ttft, 2)
                 last_pr_entry["duration_seconds"] = round(g_dur, 2)
 
-    active_entry_statuses = ("running", "generating", "waiting_ttft", "compacting", "pending", "waiting")
+    active_entry_statuses = ("running", "generating", "waiting_ttft", "retrying", "preparing", "compacting", "pending", "waiting")
     for idx_e, e in enumerate(entries):
         closed = idx_e < len(entries) - 1 or (term_step_idx >= 0 and term_step_idx >= e["end_idx"])
         if closed:
@@ -1896,9 +2041,22 @@ def collect_activity_summary(
     term_reason = TERM_REASON_NAMES.get(term_reason_code, "")
     executor_active = bool(steps and (term_step_idx < 0 or term_step_idx < len(steps) - 1))
     last_summary = raw_summaries[-1] if (raw_summaries and last_step is not None and raw_summaries[-1]["idx"] == last_step.pos) else None
+    last_err = _parse_error_step(last_step) if last_step is not None else None
+
+    observed = aggregate_observed_steps(
+        steps,
+        gen,
+        is_subagent=is_subagent,
+        term_step_idx=term_step_idx,
+        step_summaries=step_summaries,
+    )
+    tail_observed = observed[-1] if observed else None
+    tail_retrying = bool(tail_observed is not None and tail_observed["status"] == "retrying" and not last_terminated)
 
     if has_inflight_step and last_summary is not None and last_summary["status"] == "compacting":
         state = "compacting"
+    elif tail_retrying:
+        state = "retrying"
     elif has_inflight_step and last_summary is not None and last_summary["status"] == "waiting_ttft":
         state = "waiting_ttft"
     elif has_inflight_step and last_step is not None and last_step.status == STATUS_GENERATING:
@@ -1906,6 +2064,8 @@ def collect_activity_summary(
     elif has_inflight_step:
         state = "generating" if (last_summary is not None and last_summary["status"] == "generating") else "running"
     elif last_step is not None and not last_detached_bg and last_step.status in (STATUS_ERROR, STATUS_INVALID):
+        state = "error"
+    elif last_err is not None and last_err["is_terminal"]:
         state = "error"
     elif last_step is not None and not last_detached_bg and last_step.status in (STATUS_CANCELED, STATUS_INTERRUPTED, STATUS_HALTED):
         state = "canceled"
@@ -1922,18 +2082,17 @@ def collect_activity_summary(
     else:
         state = "idle"
 
-    observed = aggregate_observed_steps(
-        steps,
-        gen,
-        is_subagent=is_subagent,
-        term_step_idx=term_step_idx,
-        step_summaries=step_summaries,
-    )
-
     current_step_idx = last_step.pos if last_step is not None else -1
-    if has_inflight_step and last_summary is not None:
+    if tail_retrying and tail_observed is not None:
+        current_action = tail_observed["label"]
+        current_step_idx = tail_observed["idx"]
+        if tail_observed.get("started_at") is not None:
+            current_step_started_at = tail_observed["started_at"]
+    elif has_inflight_step and last_summary is not None:
         current_action = last_summary["label"]
         current_step_idx = last_summary["idx"]
+    elif last_err is not None and last_err["is_terminal"]:
+        current_action = last_err["reason"] or last_err["title"] or "Error"
     elif state == "generating":
         current_action = "Generating response…"
     elif raw_summaries:
@@ -1945,7 +2104,7 @@ def collect_activity_summary(
         ):
             current_action = raw_summaries[-2]["label"]
             current_step_idx = raw_summaries[-2]["idx"]
-        elif raw_summaries[-1]["status"] in ("waiting_ttft", "generating", "compacting") and observed:
+        elif raw_summaries[-1]["status"] in ("waiting_ttft", "retrying", "generating", "compacting") and observed:
             current_action = observed[-1]["label"]
             current_step_idx = observed[-1]["idx"]
         else:
@@ -2247,7 +2406,7 @@ def collect_subagent_summary(
     return summary
 
 
-ACTIVE_SUBAGENT_STATES = ("running", "generating", "waiting_ttft", "compacting", "starting")
+ACTIVE_SUBAGENT_STATES = ("running", "generating", "waiting_ttft", "retrying", "preparing", "compacting", "starting")
 
 
 def _subagent_sort_key(item: tuple[int, dict]) -> tuple[int, int, int, int]:

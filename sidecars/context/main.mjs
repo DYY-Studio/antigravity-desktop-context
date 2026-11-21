@@ -576,15 +576,17 @@ async function findPython() {
 
 let workerState = null;
 let workerStartPromise = null;
+let workerEpoch = 0;
 let exitHookRegistered = false;
 
-export function stopReportWorker() {
-  const ws = workerState;
-  workerState = null;
-  if (!ws) return;
+function teardownWorker(ws, reason) {
+  if (!ws || ws.closed) return;
+  ws.closed = true;
+  ws.stopping = true;
+  if (workerState === ws) workerState = null;
   for (const { reject, timer } of ws.pending.values()) {
     clearTimeout(timer);
-    reject(new Error('Python report worker stopped'));
+    reject(new Error(reason));
   }
   ws.pending.clear();
   try { ws.rl.close(); } catch { /* ignore */ }
@@ -592,28 +594,82 @@ export function stopReportWorker() {
   try { ws.proc.kill(); } catch { /* ignore */ }
 }
 
+function retireWorker(ws) {
+  if (!ws || ws.closed) return;
+  if (workerState === ws) workerState = null;
+  if (ws.pending.size === 0) {
+    teardownWorker(ws, 'Python report worker retired');
+  } else {
+    ws.retiring = true;
+  }
+}
+
+export function stopReportWorker() {
+  workerEpoch += 1;
+  if (workerState) teardownWorker(workerState, 'Python report worker stopped');
+}
+
 async function ensureReportWorker() {
   const scriptStamp = fileStamp(SCRIPT);
-  if (workerState && workerState.scriptStamp === scriptStamp && !workerState.proc.killed && workerState.proc.exitCode === null) {
+  if (
+    workerState &&
+    !workerState.closed &&
+    !workerState.retiring &&
+    workerState.scriptStamp === scriptStamp &&
+    !workerState.proc.killed &&
+    workerState.proc.exitCode === null &&
+    !workerState.proc.stdin.destroyed &&
+    workerState.proc.stdin.writable
+  ) {
     return workerState;
   }
   if (workerStartPromise) return workerStartPromise;
+  const startEpoch = workerEpoch;
   workerStartPromise = (async () => {
-    stopReportWorker();
+    if (workerState) retireWorker(workerState);
     const { cmd, pre } = await findPython();
+    if (workerEpoch !== startEpoch) {
+      throw new Error('Python report worker stopped during startup');
+    }
     const proc = spawn(cmd, [...pre, SCRIPT, '--worker'], {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
       windowsHide: true,
     });
     const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
-    const ws = { proc, rl, scriptStamp, nextId: 1, pending: new Map(), stderr: '' };
+    const ws = {
+      proc,
+      rl,
+      scriptStamp,
+      nextId: 1,
+      pending: new Map(),
+      stderr: '',
+      closed: false,
+      stopping: false,
+      retiring: false,
+    };
     workerState = ws;
 
     if (!exitHookRegistered) {
       exitHookRegistered = true;
       process.once('exit', stopReportWorker);
     }
+
+    const failAll = (reason) => {
+      if (ws.closed) return;
+      ws.closed = true;
+      if (workerState === ws) workerState = null;
+      for (const { reject, timer } of ws.pending.values()) {
+        clearTimeout(timer);
+        reject(new Error(reason));
+      }
+      ws.pending.clear();
+      try { ws.rl.close(); } catch { /* ignore */ }
+    };
+
+    proc.stdin.on('error', (err) => {
+      if (!ws.stopping) failAll(err.message);
+    });
 
     proc.stderr.on('data', (chunk) => {
       ws.stderr = (ws.stderr + chunk.toString('utf8')).slice(-4096);
@@ -626,6 +682,7 @@ async function ensureReportWorker() {
       try {
         msg = JSON.parse(trimmed);
       } catch {
+        console.error('[context] ignoring malformed worker stdout line');
         return;
       }
       const entry = ws.pending.get(msg.id);
@@ -637,16 +694,10 @@ async function ensureReportWorker() {
       } else {
         entry.reject(new Error(msg.error || 'context_report worker error'));
       }
-    });
-
-    const failAll = (reason) => {
-      if (workerState === ws) workerState = null;
-      for (const { reject, timer } of ws.pending.values()) {
-        clearTimeout(timer);
-        reject(new Error(reason));
+      if (ws.retiring && ws.pending.size === 0) {
+        teardownWorker(ws, 'Python report worker retired');
       }
-      ws.pending.clear();
-    };
+    });
 
     proc.on('error', (err) => failAll(err.message));
     proc.on('close', (code) => {
@@ -663,11 +714,15 @@ async function ensureReportWorker() {
 
 export async function runReportWorker(reqPayload, timeoutMs = 20000) {
   const ws = await ensureReportWorker();
+  if (ws.closed || ws.proc.killed || ws.proc.exitCode !== null || ws.proc.stdin.destroyed || !ws.proc.stdin.writable) {
+    teardownWorker(ws, 'Python report worker stdin not writable');
+    throw new Error('Python report worker stdin not writable');
+  }
   const id = ws.nextId++;
   return new Promise((resolvePromise, reject) => {
     const timer = setTimeout(() => {
       ws.pending.delete(id);
-      if (workerState === ws) stopReportWorker();
+      teardownWorker(ws, 'context_report worker timeout');
       reject(new Error('context_report worker timeout'));
     }, timeoutMs);
     ws.pending.set(id, { resolve: resolvePromise, reject, timer });
@@ -676,7 +731,7 @@ export async function runReportWorker(reqPayload, timeoutMs = 20000) {
     } catch (err) {
       ws.pending.delete(id);
       clearTimeout(timer);
-      if (workerState === ws) stopReportWorker();
+      teardownWorker(ws, err.message);
       reject(err);
     }
   });
@@ -1001,14 +1056,20 @@ async function computeReport(conversationId, workspaceUri, targetId) {
   const workspace = workspacePath(workspaceUri);
   const cached = cache.get(activeId);
   const activeLiveSig = liveTrajectorySig(liveSummaries[activeId]);
+  const dbStamp = fileStamp(db);
+  const walStamp = fileStamp(`${db}-wal`);
+  const scriptStamp = fileStamp(SCRIPT);
+  const catalogStamp = fileStamp(CATALOG_PATH);
   const { dbSig: subDbSig, liveSig: subLiveSig } = subagentCacheSignatures(activeId, liveSummaries, cached?.baseReport?.subagents || cached?.report?.subagents);
-  const baseKey = [fileStamp(db), fileStamp(`${db}-wal`), fileStamp(SCRIPT), workspace, fileStamp(CATALOG_PATH), subDbSig].join('|');
+  const baseKey = [dbStamp, walStamp, scriptStamp, workspace, catalogStamp, subDbSig].join('|');
   const fullKey = [baseKey, activeLiveSig, subLiveSig, hostId].join('|');
   if (cached && cached.key === fullKey) {
     return { ...cached.report, hookConfig: readHookConfig() };
   }
 
   let baseParsed;
+  let storedBaseKey = baseKey;
+  let storedFullKey = fullKey;
   if (cached && cached.baseKey === baseKey && cached.baseReport) {
     baseParsed = cached.baseReport;
   } else {
@@ -1017,6 +1078,9 @@ async function computeReport(conversationId, workspaceUri, targetId) {
       model_catalog: existsSync(CATALOG_PATH) ? CATALOG_PATH : '',
       workspace,
     });
+    const nextSubSigs = subagentCacheSignatures(activeId, liveSummaries, baseParsed.subagents);
+    storedBaseKey = [dbStamp, walStamp, scriptStamp, workspace, catalogStamp, nextSubSigs.dbSig].join('|');
+    storedFullKey = [storedBaseKey, activeLiveSig, nextSubSigs.liveSig, hostId].join('|');
   }
 
   const parsed = structuredClone(baseParsed);
@@ -1037,7 +1101,7 @@ async function computeReport(conversationId, workspaceUri, targetId) {
     updatedAt: new Date().toISOString(),
   };
   cache.delete(activeId);
-  cache.set(activeId, { key: fullKey, baseKey, baseReport: baseParsed, report: result });
+  cache.set(activeId, { key: storedFullKey, baseKey: storedBaseKey, baseReport: baseParsed, report: result });
   if (cache.size > 8) {
     const oldest = cache.keys().next().value;
     if (oldest) cache.delete(oldest);

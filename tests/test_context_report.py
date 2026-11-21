@@ -820,6 +820,11 @@ class ReportTest(unittest.TestCase):
         sub.step(PLANNER_RESPONSE, metadata=f(1, f(1, 101)), payload_field=P_PLANNER, payload=f(1, "working"), status=8)
         sub.close()
 
+        # Also place a bogus directory named *.db and a corrupt .db file in the same folder
+        (self.home / "not_a_file.db").mkdir()
+        corrupt_path = self.home / "corrupt.db"
+        corrupt_path.write_bytes(b"not a sqlite database")
+
         db = ConversationDB(db_path)
         db.step(USER_INPUT, metadata=f(1, f(1, 1000)), payload_field=P_USER, payload=f(2, "hello"))
         # Earlier in-flight tool step (pos 1) that will finish later
@@ -827,6 +832,7 @@ class ReportTest(unittest.TestCase):
                 payload_field=context_report.STEP_GENERIC, payload=f(2, f(1, "running")), status=2)
         # Tail waiting-TTFT planner step (pos 2)
         db.step(PLANNER_RESPONSE, metadata=f(1, f(1, 1002)), payload_field=P_PLANNER, payload=b"", status=8)
+        db.generation([group(7, 10)], usage=usage(input_tokens=10, output=5, cache_read=10))
         db.close()
 
         cache = context_report.ReportCache()
@@ -836,8 +842,11 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(p1["state"], "waiting_ttft")
         self.assertEqual(len(p1["subagents"]), 1)
         self.assertEqual(p1["subagents"][0]["state"], "generating")
+        # Corrupt file must not be negative-cached in dir_lineage
+        dir_bucket = cache.dir_lineage.get(str(self.home.resolve()), {})
+        self.assertNotIn("corrupt", dir_bucket)
 
-        # 2. In-place TTFT -> Thinking/Gen update on tail + earlier in-flight tool completes + new step appended
+        # 2. In-place TTFT -> Thinking/Gen update + earlier in-flight tool completes + same-length gen_metadata update + new step appended
         conn = sqlite3.connect(db_path)
         md_tool_done = m(f(1, f(1, 1001)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "echo hi"})))), f(7, f(1, 1005)))
         pb_tool_done = m(f(1, GENERIC), f(4, 3), f(5, md_tool_done), f(context_report.STEP_GENERIC, f(2, f(1, "done"))))
@@ -846,9 +855,18 @@ class ReportTest(unittest.TestCase):
         md_gen = m(f(1, f(1, 1002)), f(6, f(1, 1004)))
         pb_gen = m(f(1, PLANNER_RESPONSE), f(4, 8), f(5, md_gen), f(P_PLANNER, f(8, "thinking now")))
         conn.execute("UPDATE steps SET status = 8, metadata = ?, step_payload = ? WHERE idx = 2", (md_gen, pb_gen))
+
+        # Same-length in-place update on gen_metadata (10 -> 20 keeps exact byte length)
+        cwm2 = m(f(1, 0), f(3, m(f(1, group(7, 20)))), f(4, 1_000_000))
+        gen_same_len = m(
+            f(1, m(f(4, usage(input_tokens=20, output=5, cache_read=20)), f(9, m(f(2, -1 & 0xFFFFFFFFFFFFFFFF), f(10, cwm2))), f(21, "Test Model"))),
+            f(3, f(28, "test-model")),
+        )
+        old_gen_bytes = conn.execute("SELECT data FROM gen_metadata WHERE idx = 0").fetchone()[0]
+        self.assertEqual(len(old_gen_bytes), len(gen_same_len))
+        conn.execute("UPDATE gen_metadata SET data = ? WHERE idx = 0", (gen_same_len,))
         conn.commit()
         conn.close()
-        # Bump mtime to guarantee stamp change even on coarse filesystems
         st = db_path.stat()
         os.utime(db_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
 
@@ -858,6 +876,25 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(p2["state"], "generating")
         self.assertEqual(p2["recent_steps"][-1]["phase"], "thinking")
         self.assertEqual(p2["recent_steps"][0]["status"], "done")
+        self.assertEqual(p2["cache_stats"]["last_cache_read_tokens"], 20)
+
+        # 2b. Append a brand new step (idx = 3)
+        conn = sqlite3.connect(db_path)
+        md_done = m(f(1, f(1, 1002)), f(6, f(1, 1004)), f(7, f(1, 1008)))
+        pb_done = m(f(1, PLANNER_RESPONSE), f(4, 3), f(5, md_done), f(P_PLANNER, f(1, "all set")))
+        conn.execute("UPDATE steps SET status = 3, metadata = ?, step_payload = ? WHERE idx = 2", (md_done, pb_done))
+        md_u2 = f(1, f(1, 1010))
+        pb_u2 = m(f(1, USER_INPUT), f(4, 3), f(5, md_u2), f(P_USER, f(2, "next")))
+        conn.execute("INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (3, ?, 3, ?, ?)", (USER_INPUT, md_u2, pb_u2))
+        conn.commit()
+        conn.close()
+        st = db_path.stat()
+        os.utime(db_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_500_000))
+
+        p2b, *_ = context_report.build_report(db_path, cache=cache)
+        p2b_full, *_ = context_report.build_report(db_path, cache=None)
+        self.assertEqual(p2b, p2b_full)
+        self.assertEqual(p2b["step_count"], 4)
 
         # 3. Update subagent DB -> cached subagent invalidates and updates
         conn_s = sqlite3.connect(sub_path)
@@ -916,6 +953,20 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(lines[1]["id"], 2)
         self.assertTrue(lines[2]["ok"])
         self.assertEqual(lines[2]["result"], p4)
+
+        # 6. Node main.mjs runReportWorker / stopReportWorker: concurrent calls + restart after stop
+        main_mjs = SCRIPT.parent / "main.mjs"
+        js_worker = (
+            f"import {{ runReportWorker, stopReportWorker }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const db = {json.dumps(str(db_path))};\n"
+            f"const [a, b] = await Promise.all([runReportWorker({{ db }}), runReportWorker({{ db }})]);\n"
+            f"stopReportWorker();\n"
+            f"const c = await runReportWorker({{ db }});\n"
+            f"stopReportWorker();\n"
+            f"console.log(JSON.stringify({{ a: a.step_count, b: b.step_count, c: c.step_count }}));\n"
+        )
+        node_out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_worker], text=True))
+        self.assertEqual(node_out, {"a": 2, "b": 2, "c": 2})
 
 
 class FormatTest(unittest.TestCase):

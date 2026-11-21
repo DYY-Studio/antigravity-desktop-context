@@ -1011,13 +1011,25 @@ def _db_stamp(db_path: Path) -> tuple[int, int, int, int]:
     return (s1[0], s1[1], s2[0], s2[1])
 
 
+def _connect_ro(db_path: Path) -> sqlite3.Connection:
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    return sqlite3.connect(uri, uri=True, isolation_level=None)
+
+
 def _load_conn_bundle(conn: sqlite3.Connection) -> tuple[list[Step], Msg | None, Msg | None, int, int]:
-    rows = conn.execute("SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx").fetchall()
-    steps = [Step(pos, r[4] or b"", r[1], r[2], r[3]) for pos, r in enumerate(rows)]
-    grow = conn.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
-    gen = Msg(grow[0]) if grow and grow[0] else None
-    tmb, term_reason, term_step_idx = _read_meta_from_conn(conn)
-    return steps, gen, tmb, term_reason, term_step_idx
+    conn.execute("BEGIN DEFERRED")
+    try:
+        rows = conn.execute("SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx").fetchall()
+        steps = [Step(pos, r[4] or b"", r[1], r[2], r[3]) for pos, r in enumerate(rows)]
+        grow = conn.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
+        gen = Msg(grow[0]) if grow and grow[0] else None
+        tmb, term_reason, term_step_idx = _read_meta_from_conn(conn)
+        return steps, gen, tmb, term_reason, term_step_idx
+    finally:
+        try:
+            conn.execute("COMMIT")
+        except sqlite3.Error:
+            pass
 
 
 def _read_meta_from_conn(conn: sqlite3.Connection) -> tuple[Msg | None, int, int]:
@@ -1041,17 +1053,22 @@ def _read_meta_from_conn(conn: sqlite3.Connection) -> tuple[Msg | None, int, int
     return tmb, term_reason, term_step_idx
 
 
-def _load_tmb_only(db_path: Path) -> Msg | None:
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+def _load_tmb_only(db_path: Path) -> tuple[bool, Msg | None]:
+    """Return (ok, tmb). ok=False signals a transient/corrupt read error that must not be negative-cached."""
+    conn = None
     try:
-        try:
-            row = conn.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
-            return Msg(row[0]) if row and row[0] else None
-        except sqlite3.Error:
-            return None
+        conn = _connect_ro(db_path)
+        row = conn.execute("SELECT data FROM trajectory_metadata_blob LIMIT 1").fetchone()
+        return True, (Msg(row[0]) if row and row[0] else None)
+    except sqlite3.Error as exc:
+        if "no such table" in str(exc).lower():
+            return True, None
+        return False, None
+    except OSError:
+        return False, None
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 class ReportCache:
@@ -1062,7 +1079,7 @@ class ReportCache:
 
     def __init__(self):
         self.conversations: dict[str, dict] = {}
-        self.dir_lineage: dict[str, tuple[tuple[int, int, int, int], str, str, dict | None]] = {}
+        self.dir_lineage: dict[str, dict[str, tuple[tuple[int, int, int, int], str, str, dict | None]]] = {}
         self.subagent_summaries: dict[str, tuple[tuple, dict]] = {}
         self.catalogs: dict[str, tuple[tuple[int, int], dict]] = {}
 
@@ -1094,9 +1111,9 @@ class ReportCache:
                 entry,
             )
 
-        uri = f"{db_path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
+        conn = _connect_ro(db_path)
         try:
+            conn.execute("BEGIN DEFERRED")
             cnt_row = conn.execute("SELECT count(*), max(idx) FROM steps").fetchone()
             total_count = int(cnt_row[0] or 0)
             max_idx = cnt_row[1]
@@ -1129,7 +1146,12 @@ class ReportCache:
 
                 updated_old = [r for r in rows if r[0] < anchor_idx]
                 tail_rows = [r for r in rows if r[0] >= anchor_idx]
-                if tail_rows and tail_rows[0][0] == anchor_idx and len(tail_rows) == total_count - tail_pos:
+                if (
+                    len(updated_old) == len(old_pending)
+                    and tail_rows
+                    and tail_rows[0][0] == anchor_idx
+                    and len(tail_rows) == total_count - tail_pos
+                ):
                     steps = entry["steps"]
                     idxs = entry["idxs"]
                     idx_to_pos = entry["idx_to_pos"]
@@ -1138,10 +1160,8 @@ class ReportCache:
                     sum_sub = entry["step_summaries_sub"]
 
                     # Refresh previously in-flight historical steps
-                    seen_old: set[int] = set()
                     for r in updated_old:
                         r_idx = r[0]
-                        seen_old.add(r_idx)
                         pos = idx_to_pos.get(r_idx)
                         if pos is not None and pos < tail_pos:
                             st = Step(pos, r[4] or b"", r[1], r[2], r[3])
@@ -1152,9 +1172,6 @@ class ReportCache:
                                 pending.add(r_idx)
                             else:
                                 pending.discard(r_idx)
-                    for missing_idx in old_pending:
-                        if missing_idx not in seen_old:
-                            pending.discard(missing_idx)
 
                     # Replace tail from tail_pos onward
                     for old_pos in range(tail_pos, len(steps)):
@@ -1202,7 +1219,7 @@ class ReportCache:
 
             grow = conn.execute("SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
             if grow and grow[1]:
-                gen_sig = (grow[0], len(grow[1]))
+                gen_sig = (grow[0], grow[1])
                 if entry["gen_sig"] != gen_sig:
                     entry["gen_sig"] = gen_sig
                     entry["gen"] = Msg(grow[1])
@@ -1216,6 +1233,10 @@ class ReportCache:
             entry["term_step_idx"] = term_step_idx
             entry["stamp"] = stamp
         finally:
+            try:
+                conn.execute("COMMIT")
+            except sqlite3.Error:
+                pass
             conn.close()
 
         self.conversations.pop(key, None)
@@ -1223,28 +1244,6 @@ class ReportCache:
         while len(self.conversations) > self.MAX_CONVERSATIONS:
             self.conversations.pop(next(iter(self.conversations)))
         return entry["steps"], entry["gen"], entry["tmb"], entry["term_reason"], entry["term_step_idx"], entry
-
-
-def load(db_path: Path) -> tuple[list[Step], Msg | None]:
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
-    try:
-        rows = conn.execute("SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx").fetchall()
-        steps = [Step(pos, r[4] or b"", r[1], r[2], r[3]) for pos, r in enumerate(rows)]
-        row = conn.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
-    finally:
-        conn.close()
-    return steps, (Msg(row[0]) if row else None)
-
-
-def load_meta(db_path: Path) -> tuple[Msg | None, int, int]:
-    """Read trajectory_metadata_blob and latest executor_metadata termination info."""
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
-    try:
-        return _read_meta_from_conn(conn)
-    finally:
-        conn.close()
 
 
 def parse_trajectory_lineage(tmb: Msg | None, conv_id: str) -> dict:
@@ -2026,20 +2025,27 @@ def discover_subagents(
             order += 1
 
     if conv_dir.is_dir():
+        resolved_dir = conv_dir.resolve()
+        dir_key = str(resolved_dir)
+        dir_cache = cache.dir_lineage.setdefault(dir_key, {}) if cache is not None else None
         db_entries: list[tuple[int, str, Path, tuple[int, int]]] = []
         wal_stats: dict[str, tuple[int, int]] = {}
         try:
-            with os.scandir(conv_dir) as it:
+            with os.scandir(resolved_dir) as it:
                 for de in it:
                     name = de.name
                     if name.endswith(".db"):
                         try:
+                            if not de.is_file():
+                                continue
                             st = de.stat()
                         except OSError:
                             continue
                         db_entries.append((st.st_mtime_ns, name[:-3], Path(de.path), (st.st_mtime_ns, st.st_size)))
                     elif name.endswith(".db-wal"):
                         try:
+                            if not de.is_file():
+                                continue
                             st = de.stat()
                         except OSError:
                             continue
@@ -2048,28 +2054,29 @@ def discover_subagents(
             db_entries = []
 
         db_entries.sort(key=lambda item: item[0])
-        seen_keys: set[str] | None = set() if cache is not None else None
+        seen_names: set[str] | None = set() if dir_cache is not None else None
         for _, sub_id, other_db, db_st in db_entries:
-            cache_key = str(other_db)
-            if seen_keys is not None:
-                seen_keys.add(cache_key)
+            if seen_names is not None:
+                seen_names.add(sub_id)
             if sub_id == conv_id:
                 continue
             wal_st = wal_stats.get(sub_id, (0, 0))
             stamp = (db_st[0], db_st[1], wal_st[0], wal_st[1])
-            cached = cache.dir_lineage.get(cache_key) if cache is not None else None
+            cached = dir_cache.get(sub_id) if dir_cache is not None else None
             if cached is not None and cached[0] == stamp:
                 p_id, r_id, lineage = cached[1], cached[2], cached[3]
             else:
-                tmb = _load_tmb_only(other_db)
+                ok, tmb = _load_tmb_only(other_db)
+                if not ok:
+                    continue
                 if tmb is None:
                     p_id, r_id, lineage = "", "", None
                 else:
                     p_id = tmb.str(5)
                     r_id = tmb.str(6)
                     lineage = parse_trajectory_lineage(tmb, sub_id)
-                if cache is not None:
-                    cache.dir_lineage[cache_key] = (stamp, p_id, r_id, lineage)
+                if dir_cache is not None:
+                    dir_cache[sub_id] = (stamp, p_id, r_id, lineage)
             if lineage is None:
                 continue
             if p_id != conv_id and r_id != conv_id:
@@ -2098,11 +2105,10 @@ def discover_subagents(
                 if lineage["created_at"]:
                     entry["created_at"] = lineage["created_at"]
 
-        if cache is not None and seen_keys is not None:
-            conv_prefix = str(conv_dir)
-            stale = [k for k in cache.dir_lineage if k.startswith(conv_prefix) and k not in seen_keys]
+        if dir_cache is not None and seen_names is not None:
+            stale = [k for k in dir_cache if k not in seen_names]
             for k in stale:
-                cache.dir_lineage.pop(k, None)
+                dir_cache.pop(k, None)
 
     return sorted(found.values(), key=lambda x: (x["created_at"] or float("inf"), x["_order"]))
 
@@ -2168,8 +2174,7 @@ def collect_subagent_summary(
             cache.subagent_summaries[sub_id] = cache.subagent_summaries.pop(sub_id)
             return cached[1]
 
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    conn = _connect_ro(db_path)
     try:
         steps, gen, tmb, term_reason_code, term_step_idx = _load_conn_bundle(conn)
     finally:
@@ -2361,8 +2366,7 @@ def build_report(
     if cache is not None:
         steps, gen, tmb, term_reason_code, term_step_idx, conv_entry = cache.load_conversation(db_path)
     else:
-        uri = f"{db_path.resolve().as_uri()}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True)
+        conn = _connect_ro(db_path)
         try:
             steps, gen, tmb, term_reason_code, term_step_idx = _load_conn_bundle(conn)
         finally:
@@ -2492,7 +2496,7 @@ def run_worker():
             resp = {"id": req_id, "ok": True, "result": payload}
         except Exception as exc:
             resp = {"id": req_id, "ok": False, "error": str(exc)}
-        sys.stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
+        sys.stdout.write(json.dumps(resp, separators=(",", ":"), allow_nan=False) + "\n")
         sys.stdout.flush()
 
 

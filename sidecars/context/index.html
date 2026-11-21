@@ -251,7 +251,9 @@
 
   .state-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--dim); }
   .state-dot.running, .state-dot.generating, .state-dot.starting { background: var(--c-agent); }
+  .state-dot.preparing { background: var(--c-user); }
   .state-dot.waiting_ttft { background: var(--c-warn); }
+  .state-dot.retrying { background: var(--c-err); }
   .state-dot.compacting { background: var(--c-custom); }
   .state-dot.reported { background: var(--c-ok); }
   .state-dot.canceled { background: var(--c-warn); }
@@ -272,9 +274,17 @@
     color: var(--c-agent);
     border-color: color-mix(in srgb, var(--c-agent) 45%, transparent);
   }
+  .state-pill.preparing {
+    color: var(--c-user);
+    border-color: color-mix(in srgb, var(--c-user) 45%, transparent);
+  }
   .state-pill.waiting_ttft {
     color: var(--c-warn);
     border-color: color-mix(in srgb, var(--c-warn) 45%, transparent);
+  }
+  .state-pill.retrying {
+    color: var(--c-err);
+    border-color: color-mix(in srgb, var(--c-err) 45%, transparent);
   }
   .state-pill.compacting {
     color: var(--c-custom);
@@ -372,6 +382,12 @@
   .act-steps > .step-item.is-waiting {
     background: color-mix(in srgb, var(--c-warn) 7%, transparent);
   }
+  .act-steps > .step-item.is-preparing {
+    background: color-mix(in srgb, var(--c-user) 7%, transparent);
+  }
+  .act-steps > .step-item.is-retrying {
+    background: color-mix(in srgb, var(--c-err) 8%, transparent);
+  }
   .act-steps > .step-item.is-compacting {
     background: color-mix(in srgb, var(--c-custom) 8%, transparent);
   }
@@ -449,6 +465,7 @@
   .step-tag.tag-agent { color: var(--c-agent); border-color: color-mix(in srgb, var(--c-agent) 45%, transparent); }
   .step-tag.tag-custom { color: var(--c-custom); border-color: color-mix(in srgb, var(--c-custom) 42%, transparent); }
   .step-tag.tag-user { color: var(--c-user); border-color: color-mix(in srgb, var(--c-user) 40%, transparent); }
+  .step-tag.tag-err { color: var(--c-err); border-color: color-mix(in srgb, var(--c-err) 45%, transparent); }
   .step-lbl {
     color: var(--fg);
     font-size: 12px;
@@ -484,14 +501,15 @@
     flex: 0 0 auto;
     white-space: nowrap;
   }
-  .m-in { min-inline-size: 48px; }
-  .m-out { min-inline-size: 51px; }
-  .m-cache { min-inline-size: 71px; }
-  .m-ttft { min-inline-size: 55px; }
+  .m-in { min-inline-size: 40px; }
+  .m-out { min-inline-size: 44px; }
+  .m-cache { min-inline-size: 60px; }
+  .m-ttft { min-inline-size: 48px; }
   .m-k { margin-inline-end: 2px; opacity: .82; }
   .m-cell strong { color: var(--fg); font-weight: 500; }
   .m-cell.is-zero strong { color: var(--dim); font-weight: 400; }
-  @container step-box (inline-size <= 346px) {
+  .m-cell.m-retry strong { color: var(--c-err); }
+  @container step-box (inline-size <= 385px) {
     .step-time .t-sec { display: none; }
   }
 
@@ -533,7 +551,9 @@
   const SYSTEM = new Set(['system_prompt', 'system_tools', 'system_overhead']);
   const STATE_LABELS = {
     starting: 'Starting',
+    preparing: 'Preparing',
     waiting_ttft: 'Waiting TTFT',
+    retrying: 'Retrying',
     compacting: 'Compacting',
     running: 'Running',
     generating: 'Generating',
@@ -542,7 +562,7 @@
     canceled: 'Canceled',
     error: 'Error',
   };
-  const ACTIVE_STATES = new Set(['starting', 'waiting_ttft', 'compacting', 'running', 'generating']);
+  const ACTIVE_STATES = new Set(['starting', 'preparing', 'waiting_ttft', 'retrying', 'compacting', 'running', 'generating']);
   const params = new URLSearchParams(location.search);
   const conversationId = (window.sidecar && window.sidecar.conversationId) || params.get('conversationId') || '';
   const doFetch = (window.sidecar && window.sidecar.fetch) || fetch;
@@ -735,6 +755,12 @@
     const raw = String(st.label || '');
     const status = st.status || 'done';
     const phase = st.phase || '';
+    if (status === 'retrying' || phase === 'retrying' || st.kind === 'retry') {
+      return { tag: 'RETRY', cls: 'tag-err', text: raw || 'Retrying request…' };
+    }
+    if (status === 'preparing' || phase === 'preparing' || st.kind === 'prep') {
+      return { tag: 'PREP', cls: 'tag-user', text: raw || 'Preparing next request…' };
+    }
     if (status === 'waiting_ttft' || phase === 'waiting_ttft') {
       return { tag: 'TTFT', cls: 'tag-tool', text: raw || 'Waiting for first token…' };
     }
@@ -776,29 +802,61 @@
     const showDot = ACTIVE_STATES.has(status) || status === 'error' || status === 'canceled';
     const dot = showDot ? `<span class="state-dot ${esc(status)}" aria-hidden="true"></span>` : '';
     const { tag, cls, text } = classifyStep(st);
-    const isLiveStep = status === 'waiting_ttft' || status === 'generating' || status === 'compacting';
-    const rowTone = status === 'waiting_ttft'
-      ? ' is-waiting'
-      : (status === 'compacting' ? ' is-compacting' : (ACTIVE_STATES.has(status) ? ' is-active' : ''));
+    const isLiveStep = status === 'waiting_ttft' || status === 'retrying' || status === 'preparing' || status === 'generating' || status === 'compacting';
+    const rowTone = status === 'retrying'
+      ? ' is-retrying'
+      : (status === 'preparing'
+        ? ' is-preparing'
+        : (status === 'waiting_ttft'
+          ? ' is-waiting'
+          : (status === 'compacting' ? ' is-compacting' : (ACTIVE_STATES.has(status) ? ' is-active' : ''))));
     const toolElapsed = status === 'running' && Number(st.active_tool_started_at) > 0
       ? `<span class="act-cur-elapsed" data-live-since="${Number(st.active_tool_started_at)}">${esc(fmtLiveElapsed(st.active_tool_started_at))}</span>`
       : '';
-    const hasMetrics = Boolean(st.has_usage || isLiveStep || st.ttft_seconds != null || st.duration_seconds != null);
+    const hasMetrics = Boolean(st.has_usage || isLiveStep || st.ttft_seconds != null || st.duration_seconds != null || st.prep_seconds != null || Number(st.retry_count) > 0);
     const startedAt = Number(st.started_at) > 0 ? Number(st.started_at) : 0;
     const clk = fmtStepClock(startedAt);
     const timeHtml = clk
       ? `<time class="step-time" datetime="${esc(clk.iso)}">${esc(clk.hm)}<span class="t-sec">${esc(clk.ss)}</span></time>`
       : '';
     let subRowHtml = '';
-    if (hasMetrics) {
+    if (st.kind === 'prep') {
+      const prepLive = status === 'preparing' && startedAt > 0
+        ? `<strong data-live-since="${startedAt}">${esc(fmtLiveElapsed(startedAt))}</strong>`
+        : '<strong>—</strong>';
+      subRowHtml = `<div class="step-sub num">
+        <span class="m-cell m-prep"><span class="m-k">Prep</span>${prepLive}</span>
+        ${timeHtml}
+      </div>`;
+    } else if (st.kind === 'retry') {
+      const retryCount = Math.max(1, Number(st.retry_count || 1));
+      const retryLive = status === 'retrying' && startedAt > 0
+        ? `<strong data-live-since="${startedAt}">${esc(fmtLiveElapsed(startedAt))}</strong>`
+        : '<strong>—</strong>';
+      subRowHtml = `<div class="step-sub num">
+        <span class="m-cell m-retry"><span class="m-k">Retry</span><strong>${esc(`${retryCount}×`)}</strong></span>
+        <span class="m-cell"><span class="m-k">Wait</span>${retryLive}</span>
+        ${timeHtml}
+      </div>`;
+    } else if (hasMetrics) {
       const cacheVal = Number(st.cache_read_tokens || 0);
       const inText = st.has_usage ? fmtTok(st.input_tokens || 0) : (isLiveStep ? '—' : '0');
       const outText = st.has_usage ? fmtTok(st.output_tokens || 0) : (status === 'generating' ? '…' : (isLiveStep ? '—' : '0'));
       const cacheText = st.has_usage ? fmtTok(cacheVal) : (isLiveStep ? '—' : '0');
+      const prepVal = st.prep_seconds != null ? Number(st.prep_seconds) : null;
+      const prepHtml = prepVal != null && prepVal >= 0.05
+        ? `<span class="m-cell m-prep"><span class="m-k">Prep</span><strong>${esc(fmtSec(prepVal))}</strong></span>`
+        : '';
+      const retryCount = Number(st.retry_count || 0);
+      const retrySec = st.retry_seconds != null && Number(st.retry_seconds) > 0 ? ` (${fmtSec(st.retry_seconds)})` : '';
+      const retryTip = st.retry_reason ? ` title="${esc(st.retry_reason)}"` : '';
+      const retryHtml = retryCount > 0
+        ? `<span class="m-cell m-retry"${retryTip}><span class="m-k">Retry</span><strong>${esc(`${retryCount}×${retrySec}`)}</strong></span>`
+        : '';
       let ttftValHtml;
       if (st.ttft_seconds != null) {
         ttftValHtml = `<strong>${esc(fmtSec(st.ttft_seconds))}</strong>`;
-      } else if ((status === 'waiting_ttft' || status === 'compacting') && startedAt > 0) {
+      } else if ((status === 'waiting_ttft' || status === 'retrying' || status === 'compacting') && startedAt > 0) {
         ttftValHtml = `<strong data-live-since="${startedAt}">${esc(fmtLiveElapsed(startedAt))}</strong>`;
       } else {
         ttftValHtml = `<strong>${isLiveStep ? '…' : '—'}</strong>`;
@@ -815,6 +873,7 @@
         <span class="m-cell m-in${st.has_usage && st.input_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">In</span><strong>${esc(inText)}</strong></span>
         <span class="m-cell m-out${st.has_usage && st.output_tokens > 0 ? '' : ' is-zero'}"><span class="m-k">Out</span><strong>${esc(outText)}</strong></span>
         <span class="m-cell m-cache${st.has_usage && cacheVal > 0 ? '' : ' is-zero'}"><span class="m-k">Cache</span><strong>${esc(cacheText)}</strong></span>
+        ${prepHtml}${retryHtml}
         <span class="m-cell m-ttft"><span class="m-k">TTFT</span>${ttftValHtml}</span>
         <span class="m-cell"><span class="m-k">E2E</span>${e2eValHtml}</span>
         ${timeHtml}
@@ -919,7 +978,7 @@
     return `<li class="sub-card">
       <div class="sub-head">
         <div class="sub-title" title="${esc(role)}${modelName ? ` (${esc(modelName)})` : ''}">
-          <span class="state-dot ${esc(state)}"></span>
+          <span class="state-dot ${esc(state)}" aria-hidden="true"></span>
           <span class="sub-role">${esc(role)}</span>
         </div>
         <span class="state-pill ${esc(state)}">${esc(stateLabel)}</span>

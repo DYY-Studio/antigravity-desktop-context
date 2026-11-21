@@ -1012,7 +1012,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(tail["retry_count"], 2)
         self.assertEqual(tail["started_at"], 4012.0)
 
-        # main.mjs keeps retrying intact while running and closes to error on IDLE+ERROR
+        # main.mjs keeps retrying intact while running and closes to error/canceled on IDLE
         main_mjs = SCRIPT.parent / "main.mjs"
         js_retry = (
             f"import {{ applyLiveAgentState }} from {json.dumps(main_mjs.as_uri())};\n"
@@ -1020,13 +1020,17 @@ class ReportTest(unittest.TestCase):
             f"applyLiveAgentState(liveRun, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 4 }});\n"
             f"const liveErr = {json.dumps(r_retry)};\n"
             f"applyLiveAgentState(liveErr, {{ status: 'CASCADE_RUN_STATUS_IDLE', latestExecutorTerminationReason: 'EXECUTOR_TERMINATION_REASON_ERROR' }});\n"
-            f"console.log(JSON.stringify({{ liveRun, liveErr }}));\n"
+            f"const liveCancel = {json.dumps(r_retry)};\n"
+            f"applyLiveAgentState(liveCancel, {{ status: 'CASCADE_RUN_STATUS_IDLE', latestExecutorTerminationReason: 'EXECUTOR_TERMINATION_REASON_USER_CANCELED' }});\n"
+            f"console.log(JSON.stringify({{ liveRun, liveErr, liveCancel }}));\n"
         )
         synced = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_retry], text=True))
         self.assertEqual(synced["liveRun"]["state"], "retrying")
         self.assertEqual(len(synced["liveRun"]["recent_steps"]), 1)
         self.assertEqual(synced["liveErr"]["state"], "error")
         self.assertEqual(synced["liveErr"]["recent_steps"][-1]["status"], "error")
+        self.assertEqual(synced["liveCancel"]["state"], "canceled")
+        self.assertEqual(synced["liveCancel"]["recent_steps"][-1]["status"], "canceled")
 
         # 2. In-flight PLANNER_RESPONSE after retries stays retrying until first token, then preserves retry stats
         db2_path = self.home / "retry_recover.db"
@@ -1053,18 +1057,21 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(r_inflight["recent_steps"][-1]["retry_seconds"], 25.5)
         self.assertIsNone(r_inflight["recent_steps"][-1]["prep_seconds"])
 
-        # After completion, retry_count/retry_seconds stay attached on the LLM turn
+        # After completion + executor_metadata termination, retry_count/retry_seconds/retry_reason survive
         conn = sqlite3.connect(db2_path)
         done_md = m(f(1, ts_pb(4125.5)), f(6, ts_pb(4128.0)), f(7, ts_pb(4130.0)), f(8, ts_pb(4130.0)), f(9, usage(500, 40)))
         done_pb = m(f(1, PLANNER_RESPONSE), f(4, 3), f(5, done_md), f(P_PLANNER, planner("Recovered")))
         conn.execute("UPDATE steps SET status=3, metadata=?, step_payload=? WHERE idx=2", (done_md, done_pb))
+        conn.execute("INSERT INTO executor_metadata (idx, data) VALUES (0, ?)", (m(f(1, 4), f(3, 2)),))
         conn.commit()
         conn.close()
         r_done, *_ = context_report.build_report(db2_path)
+        self.assertEqual(r_done["state"], "idle")
         st_done = r_done["recent_steps"][-1]
         self.assertEqual(st_done["status"], "done")
         self.assertEqual(st_done["retry_count"], 1)
         self.assertEqual(st_done["retry_seconds"], 25.5)
+        self.assertIn("request failed", st_done["retry_reason"])
         self.assertEqual(st_done["ttft_seconds"], 2.5)
         self.assertIsNone(st_done["prep_seconds"])
 
@@ -1139,6 +1146,53 @@ class ReportTest(unittest.TestCase):
         self.assertGreaterEqual(out["s2"]["recent_steps"][-1]["prep_seconds"], 0.5)
         self.assertEqual(out["sIdle"]["state"], "idle")
         self.assertEqual(out["sIdle"]["recent_steps"][-1]["status"], "done")
+
+        # 3. Out-of-order parallel tools: earlier running tool blocks preparing; completed max md.8 sets last_step_at
+        par_path = self.home / "parallel_ooo.db"
+        par_db = ConversationDB(par_path)
+        par_db.step(USER_INPUT, metadata=f(1, ts_pb(6000.0)), payload_field=P_USER, payload=user_input("run"))
+        par_db.step(
+            PLANNER_RESPONSE,
+            metadata=m(f(1, ts_pb(6000.2)), f(6, ts_pb(6002.0)), f(7, ts_pb(6003.0)), f(8, ts_pb(6003.0))),
+            payload_field=P_PLANNER,
+            payload=planner("Parallel"),
+        )
+        par_db.step(
+            GENERIC,
+            metadata=m(f(1, ts_pb(6003.1)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "sleep 30", "toolSummary": "Long task"}))))),
+            status=2,  # RUNNING
+        )
+        par_db.step(
+            GENERIC,
+            metadata=m(f(1, ts_pb(6003.1)), f(7, ts_pb(6003.1)), f(8, ts_pb(6003.15)), f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": "/repo/a.py"}))))),
+            status=3,  # DONE while sibling is still running
+        )
+        par_db.close()
+        r_par_run, *_ = context_report.build_report(par_path)
+        self.assertTrue(r_par_run["has_inflight_step"])
+        self.assertIsNone(r_par_run["last_step_at"])
+        self.assertEqual(r_par_run["state"], "running")
+        self.assertEqual(r_par_run["current_step_started_at"], 6003.1)
+        js_par = (
+            f"import {{ applyLiveAgentState }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const p = {json.dumps(r_par_run)};\n"
+            f"applyLiveAgentState(p, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 4 }});\n"
+            f"console.log(JSON.stringify(p));\n"
+        )
+        par_synced = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_par], text=True))
+        self.assertEqual(par_synced["state"], "running")
+        self.assertEqual(len(par_synced["recent_steps"]), 1)
+
+        # Once step 2 finishes at 6033.0, last_step_at uses max md.8 (6033.0), not step 3's 6003.15
+        conn = sqlite3.connect(par_path)
+        done2_md = m(f(1, ts_pb(6003.1)), f(7, ts_pb(6003.1)), f(8, ts_pb(6033.0)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "sleep 30", "toolSummary": "Long task"})))))
+        done2_pb = m(f(1, GENERIC), f(4, 3), f(5, done2_md))
+        conn.execute("UPDATE steps SET status=3, metadata=?, step_payload=? WHERE idx=2", (done2_md, done2_pb))
+        conn.commit()
+        conn.close()
+        r_par_done, *_ = context_report.build_report(par_path)
+        self.assertFalse(r_par_done["has_inflight_step"])
+        self.assertEqual(r_par_done["last_step_at"], 6033.0)
 
 
 class FormatTest(unittest.TestCase):

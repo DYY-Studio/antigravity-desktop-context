@@ -929,9 +929,12 @@ export function applyLiveAgentState(target, live, isSubagent = false, maxRecent 
     const startKey = `${convId}:${nextIdx}:${isCompacting ? 'compact' : (isPreparing ? 'prep' : 'ttft')}`;
     const prevTurnEndedAtTail = Number.isInteger(target.term_step_idx) && target.term_step_idx >= dbSteps - 1;
     const lastAt = Number(target.last_step_at) || 0;
-    const sawPrep = !isPreparing && !isCompacting && inflightStartMap.has(prepKey);
+    const rawPrepStart = !isPreparing && !isCompacting ? (inflightStartMap.get(prepKey) || 0) : 0;
+    const hasRecentLastAt = !prevTurnEndedAtTail && !target.has_inflight_step && lastAt > 0 && nowSec - lastAt >= 0 && nowSec - lastAt < 300;
+    const sawPrep = rawPrepStart > 0 && nowSec - rawPrepStart >= 0 && nowSec - rawPrepStart < 300 && (!hasRecentLastAt || rawPrepStart >= lastAt);
+    if (rawPrepStart > 0 && !sawPrep) inflightStartMap.delete(prepKey);
     let startedAt;
-    if (!sawPrep && !prevTurnEndedAtTail && !target.has_inflight_step && lastAt > 0 && nowSec - lastAt >= 0 && nowSec - lastAt < 300) {
+    if (!sawPrep && hasRecentLastAt) {
       startedAt = lastAt;
       if (isPreparing) setInflightStart(prepKey, startedAt);
     } else {
@@ -1045,9 +1048,11 @@ export function applyLiveAgentState(target, live, isSubagent = false, maxRecent 
       if (tail && ACTIVE_SUBAGENT_STATES.has(tail.status)) {
         const prevStatus = tail.status;
         const prevLabel = tail.label;
-        const isErrClose = prevStatus === 'retrying' && term.endsWith('ERROR');
-        tail.status = isErrClose ? 'error' : 'done';
-        tail.phase = isErrClose ? 'error' : 'done';
+        const closeStatus = prevStatus === 'retrying'
+          ? (term.endsWith('ERROR') ? 'error' : (term.endsWith('USER_CANCELED') ? 'canceled' : 'done'))
+          : 'done';
+        tail.status = closeStatus;
+        tail.phase = closeStatus;
         delete tail.active_tool_started_at;
         if (prevStatus === 'compacting' && typeof tail.label === 'string') {
           tail.label = tail.label.replace(/^Compacting context…/, 'Compacted context');

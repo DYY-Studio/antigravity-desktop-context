@@ -1787,7 +1787,7 @@ def aggregate_observed_steps(
 
         err_info = _parse_error_step(step)
         if err_info is not None:
-            if err_info["is_terminal"] or (term_step_idx >= 0 and term_step_idx >= step.pos):
+            if err_info["is_terminal"]:
                 pending_retries.clear()
                 pre_retry_ready_ts = 0.0
                 prev_ready_ts = 0.0
@@ -2019,24 +2019,7 @@ def collect_activity_summary(
     last_step = steps[-1] if steps else None
     last_detached_bg = bool(last_step is not None and _is_detached_background_step(last_step))
     last_terminated = bool(last_step is not None and term_step_idx >= 0 and term_step_idx >= last_step.pos)
-    has_inflight_step = bool(
-        last_step is not None
-        and last_step.status in INFLIGHT_STEP_STATUSES
-        and not last_detached_bg
-        and not last_terminated
-    )
     last_step_is_compact_cmd = bool(last_step is not None and _is_compact_user_input(last_step))
-    if last_step is not None and not (
-        (last_detached_bg or has_inflight_step)
-        and pb_seconds(last_step.md.msg(7)) == 0.0
-        and pb_seconds(last_step.md.msg(8)) == 0.0
-    ):
-        last_ts = _step_last_timestamp(last_step)
-    else:
-        last_ts = 0.0
-    last_step_at = round(last_ts, 2) if last_ts > 0.0 else None
-    cur_start_ts = _step_start_timestamp(last_step) if (has_inflight_step and last_step is not None) else 0.0
-    current_step_started_at = round(cur_start_ts, 2) if cur_start_ts > 0.0 else None
 
     term_reason = TERM_REASON_NAMES.get(term_reason_code, "")
     executor_active = bool(steps and (term_step_idx < 0 or term_step_idx < len(steps) - 1))
@@ -2052,17 +2035,54 @@ def collect_activity_summary(
     )
     tail_observed = observed[-1] if observed else None
     tail_retrying = bool(tail_observed is not None and tail_observed["status"] == "retrying" and not last_terminated)
+    tail_running_tool = bool(tail_observed is not None and tail_observed["status"] == "running" and not last_terminated)
+    last_step_inflight = bool(
+        last_step is not None
+        and last_step.status in INFLIGHT_STEP_STATUSES
+        and not last_detached_bg
+        and not last_terminated
+    )
+    has_inflight_step = last_step_inflight or tail_running_tool
 
-    if has_inflight_step and last_summary is not None and last_summary["status"] == "compacting":
+    if has_inflight_step or last_step is None:
+        last_ts = 0.0
+    elif (
+        tail_observed is not None
+        and tail_observed["kind"] == "llm"
+        and tail_observed["end_idx"] > tail_observed["idx"]
+        and last_step.pos <= tail_observed["end_idx"]
+    ):
+        last_ts = 0.0
+        for s in steps[tail_observed["idx"] + 1 : tail_observed["end_idx"] + 1]:
+            if _is_detached_background_step(s) and pb_seconds(s.md.msg(7)) == 0.0 and pb_seconds(s.md.msg(8)) == 0.0:
+                continue
+            ts = _step_last_timestamp(s)
+            if ts > last_ts:
+                last_ts = ts
+    elif last_detached_bg and pb_seconds(last_step.md.msg(7)) == 0.0 and pb_seconds(last_step.md.msg(8)) == 0.0:
+        last_ts = 0.0
+    else:
+        last_ts = _step_last_timestamp(last_step)
+    last_step_at = round(last_ts, 2) if last_ts > 0.0 else None
+
+    if last_step_inflight and last_step is not None:
+        cur_start_ts = _step_start_timestamp(last_step)
+        current_step_started_at = round(cur_start_ts, 2) if cur_start_ts > 0.0 else None
+    elif tail_running_tool and tail_observed is not None:
+        current_step_started_at = tail_observed.get("active_tool_started_at")
+    else:
+        current_step_started_at = None
+
+    if last_step_inflight and last_summary is not None and last_summary["status"] == "compacting":
         state = "compacting"
     elif tail_retrying:
         state = "retrying"
-    elif has_inflight_step and last_summary is not None and last_summary["status"] == "waiting_ttft":
+    elif last_step_inflight and last_summary is not None and last_summary["status"] == "waiting_ttft":
         state = "waiting_ttft"
-    elif has_inflight_step and last_step is not None and last_step.status == STATUS_GENERATING:
+    elif last_step_inflight and last_step is not None and last_step.status == STATUS_GENERATING:
         state = "generating"
     elif has_inflight_step:
-        state = "generating" if (last_summary is not None and last_summary["status"] == "generating") else "running"
+        state = "generating" if (last_step_inflight and last_summary is not None and last_summary["status"] == "generating") else "running"
     elif last_step is not None and not last_detached_bg and last_step.status in (STATUS_ERROR, STATUS_INVALID):
         state = "error"
     elif last_err is not None and last_err["is_terminal"]:
@@ -2088,7 +2108,10 @@ def collect_activity_summary(
         current_step_idx = tail_observed["idx"]
         if tail_observed.get("started_at") is not None:
             current_step_started_at = tail_observed["started_at"]
-    elif has_inflight_step and last_summary is not None:
+    elif tail_running_tool and not last_step_inflight and tail_observed is not None:
+        current_action = tail_observed["label"]
+        current_step_idx = tail_observed["end_idx"]
+    elif last_step_inflight and last_summary is not None:
         current_action = last_summary["label"]
         current_step_idx = last_summary["idx"]
     elif last_err is not None and last_err["is_terminal"]:

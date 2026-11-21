@@ -1972,7 +1972,7 @@ def aggregate_observed_steps(
                 last_pr_entry["ttft_seconds"] = round(g_ttft, 2)
                 last_pr_entry["duration_seconds"] = round(g_dur, 2)
 
-    active_entry_statuses = ("running", "generating", "waiting_ttft", "retrying", "preparing", "compacting", "pending", "waiting")
+    active_entry_statuses = ("running", "generating", "waiting_ttft", "retrying", "compacting", "pending", "waiting")
     for idx_e, e in enumerate(entries):
         closed = idx_e < len(entries) - 1 or (term_step_idx >= 0 and term_step_idx >= e["end_idx"])
         if closed:
@@ -2429,7 +2429,7 @@ def collect_subagent_summary(
     return summary
 
 
-ACTIVE_SUBAGENT_STATES = ("running", "generating", "waiting_ttft", "retrying", "preparing", "compacting", "starting")
+ACTIVE_SUBAGENT_STATES = ("running", "generating", "waiting_ttft", "retrying", "compacting", "starting")
 
 
 def _subagent_sort_key(item: tuple[int, dict]) -> tuple[int, int, int, int]:

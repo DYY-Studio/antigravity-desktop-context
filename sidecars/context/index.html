@@ -251,7 +251,6 @@
 
   .state-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--dim); }
   .state-dot.running, .state-dot.generating, .state-dot.starting { background: var(--c-agent); }
-  .state-dot.preparing { background: var(--c-user); }
   .state-dot.waiting_ttft { background: var(--c-warn); }
   .state-dot.retrying { background: var(--c-err); }
   .state-dot.compacting { background: var(--c-custom); }
@@ -273,10 +272,6 @@
   .state-pill.running, .state-pill.generating, .state-pill.starting {
     color: var(--c-agent);
     border-color: color-mix(in srgb, var(--c-agent) 45%, transparent);
-  }
-  .state-pill.preparing {
-    color: var(--c-user);
-    border-color: color-mix(in srgb, var(--c-user) 45%, transparent);
   }
   .state-pill.waiting_ttft {
     color: var(--c-warn);
@@ -381,9 +376,6 @@
   }
   .act-steps > .step-item.is-waiting {
     background: color-mix(in srgb, var(--c-warn) 7%, transparent);
-  }
-  .act-steps > .step-item.is-preparing {
-    background: color-mix(in srgb, var(--c-user) 7%, transparent);
   }
   .act-steps > .step-item.is-retrying {
     background: color-mix(in srgb, var(--c-err) 8%, transparent);
@@ -551,7 +543,6 @@
   const SYSTEM = new Set(['system_prompt', 'system_tools', 'system_overhead']);
   const STATE_LABELS = {
     starting: 'Starting',
-    preparing: 'Preparing',
     waiting_ttft: 'Waiting TTFT',
     retrying: 'Retrying',
     compacting: 'Compacting',
@@ -562,7 +553,7 @@
     canceled: 'Canceled',
     error: 'Error',
   };
-  const ACTIVE_STATES = new Set(['starting', 'preparing', 'waiting_ttft', 'retrying', 'compacting', 'running', 'generating']);
+  const ACTIVE_STATES = new Set(['starting', 'waiting_ttft', 'retrying', 'compacting', 'running', 'generating']);
   const params = new URLSearchParams(location.search);
   const conversationId = (window.sidecar && window.sidecar.conversationId) || params.get('conversationId') || '';
   const doFetch = (window.sidecar && window.sidecar.fetch) || fetch;
@@ -758,9 +749,6 @@
     if (status === 'retrying' || phase === 'retrying' || st.kind === 'retry') {
       return { tag: 'RETRY', cls: 'tag-err', text: raw || 'Retrying request…' };
     }
-    if (status === 'preparing' || phase === 'preparing' || st.kind === 'prep') {
-      return { tag: 'PREP', cls: 'tag-user', text: raw || 'Preparing next request…' };
-    }
     if (status === 'waiting_ttft' || phase === 'waiting_ttft') {
       return { tag: 'TTFT', cls: 'tag-tool', text: raw || 'Waiting for first token…' };
     }
@@ -802,14 +790,12 @@
     const showDot = ACTIVE_STATES.has(status) || status === 'error' || status === 'canceled';
     const dot = showDot ? `<span class="state-dot ${esc(status)}" aria-hidden="true"></span>` : '';
     const { tag, cls, text } = classifyStep(st);
-    const isLiveStep = status === 'waiting_ttft' || status === 'retrying' || status === 'preparing' || status === 'generating' || status === 'compacting';
+    const isLiveStep = status === 'waiting_ttft' || status === 'retrying' || status === 'generating' || status === 'compacting';
     const rowTone = status === 'retrying'
       ? ' is-retrying'
-      : (status === 'preparing'
-        ? ' is-preparing'
-        : (status === 'waiting_ttft'
-          ? ' is-waiting'
-          : (status === 'compacting' ? ' is-compacting' : (ACTIVE_STATES.has(status) ? ' is-active' : ''))));
+      : (status === 'waiting_ttft'
+        ? ' is-waiting'
+        : (status === 'compacting' ? ' is-compacting' : (ACTIVE_STATES.has(status) ? ' is-active' : '')));
     const toolElapsed = status === 'running' && Number(st.active_tool_started_at) > 0
       ? `<span class="act-cur-elapsed" data-live-since="${Number(st.active_tool_started_at)}">${esc(fmtLiveElapsed(st.active_tool_started_at))}</span>`
       : '';
@@ -820,15 +806,7 @@
       ? `<time class="step-time" datetime="${esc(clk.iso)}">${esc(clk.hm)}<span class="t-sec">${esc(clk.ss)}</span></time>`
       : '';
     let subRowHtml = '';
-    if (st.kind === 'prep') {
-      const prepLive = status === 'preparing' && startedAt > 0
-        ? `<strong data-live-since="${startedAt}">${esc(fmtLiveElapsed(startedAt))}</strong>`
-        : '<strong>—</strong>';
-      subRowHtml = `<div class="step-sub num">
-        <span class="m-cell m-prep"><span class="m-k">Prep</span>${prepLive}</span>
-        ${timeHtml}
-      </div>`;
-    } else if (st.kind === 'retry') {
+    if (st.kind === 'retry') {
       const retryCount = Math.max(1, Number(st.retry_count || 1));
       const retryLive = status === 'retrying' && startedAt > 0
         ? `<strong data-live-since="${startedAt}">${esc(fmtLiveElapsed(startedAt))}</strong>`

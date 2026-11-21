@@ -1090,7 +1090,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(r_term["state"], "error")
         self.assertEqual(r_term["recent_steps"], [])
 
-    def test_prep_gap_and_live_preparing_transition(self):
+    def test_prep_gap_and_parallel_tool_bounds(self):
         # 1. Historical prep_seconds measured from USER_INPUT and from MAX md.8 across parallel tools
         self.db.step(USER_INPUT, metadata=f(1, ts_pb(5000.0)), payload_field=P_USER, payload=user_input("inspect"))
         self.db.step(
@@ -1121,33 +1121,25 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(r["recent_steps"][1]["prep_seconds"], 0.65)
         self.assertEqual(r["recent_steps"][1]["ttft_seconds"], 3.0)
 
-        # 2. Live preparing (liveSteps <= dbSteps) -> waiting_ttft (liveSteps > dbSteps) via applyLiveAgentState
+        # 2. Pre-first-token live synthesis stays waiting_ttft even when liveSteps == dbSteps
         main_mjs = SCRIPT.parent / "main.mjs"
-        js_prep = (
+        js_live = (
             f"import {{ applyLiveAgentState }} from {json.dumps(main_mjs.as_uri())};\n"
-            f"const base = {{ conversation_id: 'prep-conv', step_count: 4, has_inflight_step: false, term_step_idx: -1, last_step_at: Math.floor(Date.now()/1000) - 1, recent_steps: [] }};\n"
+            f"const base = {{ conversation_id: 'ttft-eq-conv', step_count: 4, has_inflight_step: false, term_step_idx: -1, last_step_at: Math.floor(Date.now()/1000) - 1, recent_steps: [] }};\n"
             f"const s1 = structuredClone(base);\n"
             f"applyLiveAgentState(s1, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 4 }});\n"
-            f"const s2 = structuredClone(base);\n"
-            f"applyLiveAgentState(s2, {{ status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 5 }});\n"
             f"const sIdle = structuredClone(s1);\n"
             f"applyLiveAgentState(sIdle, {{ status: 'CASCADE_RUN_STATUS_IDLE' }});\n"
-            f"console.log(JSON.stringify({{ s1, s2, sIdle }}));\n"
+            f"console.log(JSON.stringify({{ s1, sIdle }}));\n"
         )
-        out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_prep], text=True))
-        self.assertEqual(out["s1"]["state"], "preparing")
-        self.assertEqual(out["s1"]["step_count"], 4)
-        self.assertEqual(out["s1"]["recent_steps"][-1]["kind"], "prep")
-        self.assertEqual(out["s1"]["recent_steps"][-1]["phase"], "preparing")
-        self.assertEqual(out["s2"]["state"], "waiting_ttft")
-        self.assertEqual(out["s2"]["step_count"], 5)
-        self.assertEqual(out["s2"]["recent_steps"][-1]["phase"], "waiting_ttft")
-        self.assertIsNotNone(out["s2"]["recent_steps"][-1]["prep_seconds"])
-        self.assertGreaterEqual(out["s2"]["recent_steps"][-1]["prep_seconds"], 0.5)
+        out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_live], text=True))
+        self.assertEqual(out["s1"]["state"], "waiting_ttft")
+        self.assertEqual(out["s1"]["recent_steps"][-1]["phase"], "waiting_ttft")
+        self.assertEqual(out["s1"]["current_action"], "Waiting for first token…")
         self.assertEqual(out["sIdle"]["state"], "idle")
         self.assertEqual(out["sIdle"]["recent_steps"][-1]["status"], "done")
 
-        # 3. Out-of-order parallel tools: earlier running tool blocks preparing; completed max md.8 sets last_step_at
+        # 3. Out-of-order parallel tools: earlier running tool blocks waiting_ttft; completed max md.8 sets last_step_at
         par_path = self.home / "parallel_ooo.db"
         par_db = ConversationDB(par_path)
         par_db.step(USER_INPUT, metadata=f(1, ts_pb(6000.0)), payload_field=P_USER, payload=user_input("run"))

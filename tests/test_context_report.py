@@ -88,11 +88,11 @@ class ConversationDB:
         data = m(f(1, term_reason), f(3, last_step_idx))
         self.conn.execute("INSERT INTO executor_metadata (idx, data) VALUES ((SELECT COUNT(*) FROM executor_metadata), ?)", (data,))
 
-    def step(self, step_type: int, metadata: bytes = b"", payload_field: int | None = None, payload: bytes = b"", status: int = 3):
+    def step(self, step_type: int, metadata: bytes = b"", payload_field: int | None = None, payload: bytes = b"", status: int = 3, task_details: bytes | None = None):
         pb = m(f(1, step_type), f(4, status), f(5, metadata), f(payload_field, payload) if payload_field else b"")
         self.conn.execute(
-            "INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (?, ?, ?, ?, ?)",
-            (self.n, step_type, status, metadata, pb),
+            "INSERT INTO steps (idx, step_type, status, metadata, task_details, step_payload) VALUES (?, ?, ?, ?, ?, ?)",
+            (self.n, step_type, status, metadata, task_details, pb),
         )
         self.n += 1
 
@@ -161,7 +161,7 @@ def error_msg(msg: str, title: str = "", terminal: bool = False) -> bytes:
 
 # Step types and payload fields used below.
 USER_INPUT, PLANNER_RESPONSE, ERROR_MESSAGE, CHECKPOINT, FINISH, VIEW_FILE, CODE_ACTION, GENERIC = 14, 15, 17, 23, 2, 8, 5, 132
-P_USER, P_PLANNER, P_ERROR, P_CHECKPOINT, P_VIEW_FILE, P_CODE_ACTION = 19, 20, 24, 30, 14, 10
+P_USER, P_PLANNER, P_ERROR, P_CHECKPOINT, P_VIEW_FILE, P_CODE_ACTION, P_GENERIC = 19, 20, 24, 30, 14, 10, 140
 
 
 class ReportTest(unittest.TestCase):
@@ -1185,6 +1185,67 @@ class ReportTest(unittest.TestCase):
         r_par_done, *_ = context_report.build_report(par_path)
         self.assertFalse(r_par_done["has_inflight_step"])
         self.assertEqual(r_par_done["last_step_at"], 6033.0)
+
+    def test_background_task_status_db_and_live_rollup(self):
+        self.db.close()
+        parent_id = "11111111-1111-4111-8111-111111111111"
+        sub_id = "22222222-2222-4222-8222-222222222222"
+        parent_path = self.home / f"{parent_id}.db"
+        sub_path = self.home / f"{sub_id}.db"
+
+        p_db = ConversationDB(parent_path)
+        p_db.step(USER_INPUT, payload_field=P_USER, payload=user_input("start timer"))
+        p_db.step(
+            GENERIC,
+            metadata=f(4, m(f(2, "schedule"), f(3, json.dumps({"DurationSeconds": 180})))),
+            payload_field=P_GENERIC,
+            payload=m(f(2, f(1, "Tool is running as a background task"))),
+            status=2,
+            task_details=m(f(1, f"{parent_id}/task-1"), f(7, "3m timer")),
+        )
+        p_db.executor_meta(term_reason=4, last_step_idx=1)
+        p_db.close()
+
+        s_db = ConversationDB(sub_path)
+        s_db.trajectory_meta(parent_id=parent_id, root_id=parent_id, role="monitor", type_name="worker", created_at=100)
+        s_db.step(USER_INPUT, payload_field=P_USER, payload=user_input("watch"))
+        s_db.step(
+            GENERIC,
+            metadata=f(4, m(f(2, "schedule"), f(3, json.dumps({"CronExpression": "*/3 * * * *", "IsDaemon": True})))),
+            payload_field=P_GENERIC,
+            payload=m(f(2, f(1, "Tool is running as a background task"))),
+            status=2,
+            task_details=m(f(1, f"{sub_id}/task-1"), f(6, 1), f(7, "cron")),
+        )
+        s_db.executor_meta(term_reason=4, last_step_idx=1)
+        s_db.close()
+
+        r, *_ = context_report.build_report(parent_path)
+        self.assertEqual(r["state"], "idle")
+        self.assertEqual(r["background_tasks_running"], 2)
+        self.assertEqual(r["background_tasks_source"], "db")
+        self.assertEqual(len(r["subagents"]), 1)
+        self.assertEqual(r["subagents"][0]["state"], "idle")
+        self.assertEqual(r["subagents"][0]["background_tasks_running"], 1)
+        self.assertIn("BG ×2", r["text"])
+        self.assertIn("[IDLE · BG ×1]", r["text"])
+
+        # Live ListBackgroundTasks overrides DB counts authoritatively (and rolls up subagents)
+        main_mjs = SCRIPT.parent / "main.mjs"
+        js_bg = (
+            f"import {{ applyLiveBackgroundTaskCounts }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const p1 = {json.dumps(r)};\n"
+            f"applyLiveBackgroundTaskCounts(p1, {json.dumps(parent_id)}, {{ ok: true, counts: new Map([[{json.dumps(sub_id)}, 1]]) }}, {{}});\n"
+            f"const p2 = {json.dumps(r)};\n"
+            f"applyLiveBackgroundTaskCounts(p2, {json.dumps(parent_id)}, {{ ok: true, counts: new Map() }}, {{}});\n"
+            f"console.log(JSON.stringify({{ p1, p2 }}));\n"
+        )
+        out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_bg], text=True))
+        self.assertEqual(out["p1"]["background_tasks_running"], 1)
+        self.assertEqual(out["p1"]["background_tasks_source"], "live")
+        self.assertEqual(out["p1"]["subagents"][0]["background_tasks_running"], 1)
+        self.assertEqual(out["p2"]["background_tasks_running"], 0)
+        self.assertEqual(out["p2"]["subagents"][0]["background_tasks_running"], 0)
 
 
 class FormatTest(unittest.TestCase):

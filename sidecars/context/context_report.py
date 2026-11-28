@@ -930,6 +930,8 @@ def render_subagents(subagents: list[dict]) -> str:
         role = s.get("role") or s.get("type_name") or s["conversation_id"][:8]
         tname = f" ({s['type_name']})" if s.get("type_name") and s.get("role") else ""
         state = s.get("state", "idle").upper()
+        bg_n = int(s.get("background_tasks_running") or 0)
+        state_tag = f"{state} · BG ×{bg_n}" if bg_n > 0 else state
         used = fmt_tok(s.get("used_tokens", 0))
         budget = s.get("request_budget_tokens") or s.get("limit_tokens") or 0
         budget_str = f"/{fmt_tok(budget)} budget ({s.get('budget_pct', 0.0):.1f}%)" if budget else ""
@@ -952,7 +954,7 @@ def render_subagents(subagents: list[dict]) -> str:
         )
         action = f" — {s['current_action']}" if s.get("current_action") else ""
         out.append(
-            f" └ [{state}] {role}{tname}: {used}{budget_str}{model_str} · {s.get('step_count', 0)} steps{dur_str}{ck}{cache_str}{tps_str}{action}\n"
+            f" └ [{state_tag}] {role}{tname}: {used}{budget_str}{model_str} · {s.get('step_count', 0)} steps{dur_str}{ck}{cache_str}{tps_str}{action}\n"
         )
     return "".join(out)
 
@@ -964,6 +966,7 @@ def render(
     term_width: int,
     color: bool,
     subagents: list[dict] | None = None,
+    background_tasks_running: int = 0,
 ) -> str:
     stats = render_stats(st, model)
     grid_width = max(20, (2 * term_width) // 5)
@@ -981,7 +984,8 @@ def render(
         grid = render_grid(st, term_width if term_width >= 20 else 40, 3, color)
         body = stats + "\n" + "\n".join(grid) + "\n"
 
-    parts = ["└ Context Usage\n", "\n", body]
+    header = f"└ Context Usage · BG ×{background_tasks_running}\n" if background_tasks_running > 0 else "└ Context Usage\n"
+    parts = [header, "\n", body]
     if subagents:
         parts.append(render_subagents(subagents))
     ck = render_checkpoints(st)
@@ -1017,7 +1021,22 @@ def _connect_ro(db_path: Path) -> sqlite3.Connection:
     return sqlite3.connect(uri, uri=True, isolation_level=None)
 
 
-def _load_conn_bundle(conn: sqlite3.Connection) -> tuple[list[Step], Msg | None, Msg | None, int, int]:
+ACTIVE_BG_TASK_STATUSES = (STATUS_RUNNING, STATUS_GENERATING, STATUS_WAITING)
+
+
+def _count_running_bg_tasks_in_conn(conn: sqlite3.Connection) -> int:
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM steps "
+            "WHERE task_details IS NOT NULL AND length(task_details) > 0 AND status IN (?, ?, ?)",
+            ACTIVE_BG_TASK_STATUSES,
+        ).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return 0
+
+
+def _load_conn_bundle(conn: sqlite3.Connection) -> tuple[list[Step], Msg | None, Msg | None, int, int, int]:
     conn.execute("BEGIN DEFERRED")
     try:
         rows = conn.execute("SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx").fetchall()
@@ -1025,7 +1044,8 @@ def _load_conn_bundle(conn: sqlite3.Connection) -> tuple[list[Step], Msg | None,
         grow = conn.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
         gen = Msg(grow[0]) if grow and grow[0] else None
         tmb, term_reason, term_step_idx = _read_meta_from_conn(conn)
-        return steps, gen, tmb, term_reason, term_step_idx
+        own_bg_tasks = _count_running_bg_tasks_in_conn(conn)
+        return steps, gen, tmb, term_reason, term_step_idx, own_bg_tasks
     finally:
         try:
             conn.execute("COMMIT")
@@ -1216,6 +1236,7 @@ class ReportCache:
                     "tmb": None,
                     "term_reason": 0,
                     "term_step_idx": -1,
+                    "background_tasks_running": 0,
                 }
 
             grow = conn.execute("SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1").fetchone()
@@ -1232,6 +1253,7 @@ class ReportCache:
             entry["tmb"] = tmb
             entry["term_reason"] = term_reason
             entry["term_step_idx"] = term_step_idx
+            entry["background_tasks_running"] = _count_running_bg_tasks_in_conn(conn)
             entry["stamp"] = stamp
         finally:
             try:
@@ -2313,6 +2335,7 @@ def collect_subagent_summary(
             "type_name": meta["type_name"],
             "model": "Unknown Model",
             "state": "starting",
+            "background_tasks_running": 0,
             "termination_reason": "",
             "term_step_idx": -1,
             "has_reported": False,
@@ -2358,7 +2381,7 @@ def collect_subagent_summary(
 
     conn = _connect_ro(db_path)
     try:
-        steps, gen, tmb, term_reason_code, term_step_idx = _load_conn_bundle(conn)
+        steps, gen, tmb, term_reason_code, term_step_idx, own_bg_tasks = _load_conn_bundle(conn)
     finally:
         conn.close()
     lineage = parse_trajectory_lineage(tmb, sub_id)
@@ -2395,6 +2418,7 @@ def collect_subagent_summary(
         "type_name": type_name,
         "model": model,
         "state": activity["state"],
+        "background_tasks_running": own_bg_tasks,
         "termination_reason": activity["termination_reason"],
         "term_step_idx": activity["term_step_idx"],
         "has_reported": activity["has_reported"],
@@ -2435,9 +2459,11 @@ ACTIVE_SUBAGENT_STATES = ("running", "generating", "waiting_ttft", "retrying", "
 def _subagent_sort_key(item: tuple[int, dict]) -> tuple[int, int, int, int]:
     idx, s = item
     active = s.get("state") in ACTIVE_SUBAGENT_STATES
+    has_bg = int(s.get("background_tasks_running") or 0) > 0
+    tier = 0 if active else (1 if has_bg else 2)
     primary_ts = (s.get("created_at") or 0) if active else (s.get("last_active_at") or s.get("created_at") or 0)
     return (
-        0 if active else 1,
+        tier,
         -primary_ts,
         -(s.get("created_at") or 0),
         -idx,
@@ -2547,10 +2573,11 @@ def build_report(
     conv_entry = None
     if cache is not None:
         steps, gen, tmb, term_reason_code, term_step_idx, conv_entry = cache.load_conversation(db_path)
+        own_bg_tasks = int(conv_entry.get("background_tasks_running") or 0)
     else:
         conn = _connect_ro(db_path)
         try:
-            steps, gen, tmb, term_reason_code, term_step_idx = _load_conn_bundle(conn)
+            steps, gen, tmb, term_reason_code, term_step_idx, own_bg_tasks = _load_conn_bundle(conn)
         finally:
             conn.close()
     lineage = parse_trajectory_lineage(tmb, conv_id)
@@ -2595,6 +2622,7 @@ def build_report(
 
     req_budget = request_budget(gen)
     budget_used = effective_budget_tokens(steps, gen, st)
+    total_bg_tasks = own_bg_tasks + sum(int(s.get("background_tasks_running") or 0) for s in subagents)
     payload = {
         "conversation_id": conv_id,
         "parent_conversation_id": lineage["parent_conversation_id"],
@@ -2602,6 +2630,8 @@ def build_report(
         "subagent_info": lineage["subagent_info"],
         "model": model,
         "state": activity["state"],
+        "background_tasks_running": total_bg_tasks,
+        "background_tasks_source": "db",
         "termination_reason": activity["termination_reason"],
         "term_step_idx": activity["term_step_idx"],
         "has_reported": activity["has_reported"],
@@ -2618,7 +2648,7 @@ def build_report(
         "heading": stats_heading(st),
         "grid_segments": grid_segments(st),
         "checkpoint_view": checkpoint_view(st),
-        "text": render(st, model, system_files, width, False, subagents),
+        "text": render(st, model, system_files, width, False, subagents, background_tasks_running=total_bg_tasks),
         "model_id": model_id(gen),
         "request_budget_tokens": req_budget,
         "budget_used_tokens": budget_used,
@@ -2733,7 +2763,7 @@ def main():
         print(json.dumps(payload, indent=2))
         return
 
-    print(render(st, model, system_files, args.width, args.color, subagents))
+    print(render(st, model, system_files, args.width, args.color, subagents, background_tasks_running=payload["background_tasks_running"]))
 
 
 if __name__ == "__main__":

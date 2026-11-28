@@ -16,6 +16,7 @@
     --c-ok: #81c995;
     --c-warn: #f9ab00;
     --c-err: #f28b82;
+    --c-bg: #38bdf8;
     --fg: var(--foreground, #e3e3e3);
     --dim: var(--muted-foreground, #9aa0a6);
     --line: var(--border, rgba(127, 127, 127, .25));
@@ -89,6 +90,26 @@
     color: var(--dim);
     margin-bottom: 4px;
     flex-wrap: wrap;
+  }
+  .bg-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--fg);
+    margin-bottom: 5px;
+    padding: 4px 7px;
+    border: 1px solid color-mix(in srgb, var(--c-bg) 40%, transparent);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--c-bg) 8%, transparent);
+    flex-wrap: wrap;
+  }
+  .bg-line-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
   .budget-val,
   .budget-pct,
@@ -255,8 +276,11 @@
   .state-dot.retrying { background: var(--c-err); }
   .state-dot.compacting { background: var(--c-custom); }
   .state-dot.reported { background: var(--c-ok); }
+  .state-dot.bg-active { background: var(--c-bg); }
   .state-dot.canceled { background: var(--c-warn); }
   .state-dot.error { background: var(--c-err); }
+
+  .sub-pills { display: inline-flex; align-items: center; gap: 4px; flex: none; }
 
   .state-pill {
     font-size: 10.5px;
@@ -296,6 +320,10 @@
   .state-pill.error {
     color: var(--c-err);
     border-color: color-mix(in srgb, var(--c-err) 45%, transparent);
+  }
+  .state-pill.bg {
+    color: var(--c-bg);
+    border-color: color-mix(in srgb, var(--c-bg) 45%, transparent);
   }
 
   .sub-meter {
@@ -681,6 +709,22 @@
     </div>`;
   }
 
+  function bgLine(r) {
+    const bgCount = Number(r.background_tasks_running || 0);
+    if (bgCount <= 0) return '';
+    const state = r.state || 'idle';
+    const stateLabel = STATE_LABELS[state] || state;
+    const srcNote = r.background_tasks_source === 'db' ? ' (local DB fallback)' : '';
+    const tip = `${bgCount} background task(s) currently running (including subagents)${srcNote}. Open Background Tasks panel for details.`;
+    const stateBadge = !ACTIVE_STATES.has(state)
+      ? `<span class="state-pill ${esc(state)}">${esc(stateLabel)}</span>`
+      : '';
+    return `<div class="bg-line num" title="${esc(tip)}">
+      <span class="bg-line-label"><span class="state-dot bg-active" aria-hidden="true"></span><span>Background tasks running</span></span>
+      <span class="sub-pills">${stateBadge}<span class="state-pill bg">BG ×${bgCount}</span></span>
+    </div>`;
+  }
+
   function budgetLine(r) {
     const budget = r.request_budget_tokens;
     if (!budget || !r.limit_tokens || budget >= r.limit_tokens) return '';
@@ -873,10 +917,13 @@
     const totalRaw = Number(r.step_count || 0);
     if (!totalRaw && !steps.length) return '';
     const state = r.state || 'idle';
+    const bgCount = Number(r.background_tasks_running || 0);
+    const dotCls = (state === 'idle' && bgCount > 0) ? 'bg-active' : state;
     const stateLabel = STATE_LABELS[state] || state;
     const dur = fmtDur(r.duration_seconds);
     const metaParts = [];
     if (state === 'error' || state === 'canceled' || state === 'starting') metaParts.push(stateLabel);
+    if (bgCount > 0) metaParts.push(`BG ×${bgCount}`);
     if (r.observed_step_count) metaParts.push(`${r.observed_step_count} turns`);
     metaParts.push(`${totalRaw} steps`);
     if (dur) metaParts.push(dur);
@@ -903,7 +950,7 @@
 
     return `<section>
       <div class="sec-head">
-        <h2><span class="state-dot ${esc(state)}" aria-hidden="true"></span><span>Activity</span><span class="hint num">${esc(metaParts.join(' · '))}</span></h2>
+        <h2><span class="state-dot ${esc(dotCls)}" aria-hidden="true"></span><span>Activity</span><span class="hint num">${esc(metaParts.join(' · '))}</span></h2>
         <div class="pills act-pills num" role="group" aria-label="Visible activity steps">${limitPills}</div>
       </div>
       <div class="act-card">
@@ -917,6 +964,8 @@
     const id = s.conversation_id;
     const role = s.role || s.type_name || id.slice(0, 8);
     const state = s.state || 'idle';
+    const subBg = Number(s.background_tasks_running || 0);
+    const dotCls = (state === 'idle' && subBg > 0) ? 'bg-active' : state;
     const stateLabel = STATE_LABELS[state] || state;
     const budget = s.request_budget_tokens || s.limit_tokens || 0;
     const budgetUsed = s.budget_used_tokens || s.used_tokens || 0;
@@ -956,10 +1005,13 @@
     return `<li class="sub-card">
       <div class="sub-head">
         <div class="sub-title" title="${esc(role)}${modelName ? ` (${esc(modelName)})` : ''}">
-          <span class="state-dot ${esc(state)}" aria-hidden="true"></span>
+          <span class="state-dot ${esc(dotCls)}" aria-hidden="true"></span>
           <span class="sub-role">${esc(role)}</span>
         </div>
-        <span class="state-pill ${esc(state)}">${esc(stateLabel)}</span>
+        <div class="sub-pills">
+          <span class="state-pill ${esc(state)}">${esc(stateLabel)}</span>
+          ${subBg > 0 ? `<span class="state-pill bg num" title="${subBg} background task(s) running in this subagent">BG ×${subBg}</span>` : ''}
+        </div>
       </div>
       ${headMeta.length ? `<div class="sub-meta" title="${esc(headMeta.join(' · '))}">${esc(headMeta.join(' · '))}</div>` : ''}
       <div class="sub-meter">
@@ -987,14 +1039,17 @@
     const list = Array.isArray(r.subagents) ? r.subagents : [];
     if (!list.length) return '';
     const activeCount = list.filter((s) => ACTIVE_STATES.has(s.state)).length;
+    const bgSubCount = list.filter((s) => Number(s.background_tasks_running || 0) > 0).length;
     const reportedCount = list.filter((s) => s.state === 'reported').length;
     const totalUsed = list.reduce((sum, s) => sum + (s.used_tokens || 0), 0);
     const summaryParts = [];
     if (activeCount) summaryParts.push(`${activeCount} active`);
+    if (bgSubCount) summaryParts.push(`${bgSubCount} bg`);
     if (reportedCount) summaryParts.push(`${reportedCount} reported`);
     summaryParts.push(`${list.length} total`);
     if (totalUsed) summaryParts.push(`${fmtTok(totalUsed)} ctx`);
-    const collapsedLimit = Math.max(SUBAGENT_DEFAULT_LIMIT, activeCount);
+    const visiblePriority = list.filter((s) => ACTIVE_STATES.has(s.state) || Number(s.background_tasks_running || 0) > 0).length;
+    const collapsedLimit = Math.max(SUBAGENT_DEFAULT_LIMIT, visiblePriority);
     const canCollapse = list.length > collapsedLimit;
     const visibleList = !canCollapse || showAllSubagents ? list : list.slice(0, collapsedLimit);
     const hiddenCount = list.length - visibleList.length;
@@ -1138,6 +1193,7 @@
         <span class="of">/ ${limit ? fmtTok(limit) : 'Unknown'} tokens</span>
         ${limit ? `<span class="pct num">${r.used_pct.toFixed(1)}%</span>` : ''}
       </div>
+      ${bgLine(r)}
       ${budgetLine(r)}
       ${cacheLine(r)}
       ${tpsLine(r)}

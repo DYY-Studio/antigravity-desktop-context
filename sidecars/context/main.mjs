@@ -832,8 +832,73 @@ async function fetchLiveTrajectorySummaries() {
   }
 }
 
+async function fetchLiveBackgroundTaskCounts() {
+  try {
+    const resp = await lsRequest('ListBackgroundTasks', {});
+    const tasks = Array.isArray(resp?.tasks) ? resp.tasks : [];
+    const counts = new Map();
+    for (const item of tasks) {
+      const cid = item?.conversationId;
+      if (!cid || !item?.task) continue;
+      counts.set(cid, (counts.get(cid) || 0) + 1);
+    }
+    return { ok: true, counts };
+  } catch (err) {
+    console.error('[context] ListBackgroundTasks unavailable, falling back to local DB:', err.message);
+    return { ok: false, counts: null };
+  }
+}
+
 function liveTrajectorySig(live) {
   return live ? `${live.status || ''}:${live.stepCount || 0}:${live.latestExecutorTerminationReason || ''}` : '';
+}
+
+function collectChildConversationIds(activeId, liveSummaries, subagents) {
+  const ids = new Set();
+  if (Array.isArray(subagents)) {
+    for (const s of subagents) {
+      if (s?.conversation_id && s.conversation_id !== activeId) ids.add(s.conversation_id);
+    }
+  }
+  for (const [id, info] of Object.entries(liveSummaries || {})) {
+    if (id === activeId) continue;
+    const meta = info?.trajectoryMetadata;
+    if (meta?.parentConversationId === activeId || meta?.rootConversationId === activeId) {
+      ids.add(id);
+    }
+  }
+  return ids;
+}
+
+function liveBgSignature(activeId, liveBg, liveSummaries, subagents) {
+  if (!liveBg?.ok) return 'db';
+  const ids = Array.from(collectChildConversationIds(activeId, liveSummaries, subagents)).sort();
+  const parts = [`live:${liveBg.counts.get(activeId) || 0}`];
+  for (const id of ids) {
+    const n = liveBg.counts.get(id) || 0;
+    if (n > 0) parts.push(`${id}=${n}`);
+  }
+  return parts.join(',');
+}
+
+export function applyLiveBackgroundTaskCounts(target, activeId, liveBg, liveSummaries = {}) {
+  if (!target) return;
+  if (!liveBg?.ok) {
+    target.background_tasks_source = 'db';
+    return;
+  }
+  const subIds = collectChildConversationIds(activeId, liveSummaries, target.subagents);
+  if (Array.isArray(target.subagents)) {
+    for (const s of target.subagents) {
+      s.background_tasks_running = liveBg.counts.get(s.conversation_id) || 0;
+    }
+  }
+  let total = liveBg.counts.get(activeId) || 0;
+  for (const sid of subIds) {
+    total += liveBg.counts.get(sid) || 0;
+  }
+  target.background_tasks_running = total;
+  target.background_tasks_source = 'live';
 }
 
 function subagentCacheSignatures(activeId, liveSummaries, cachedSubagents) {
@@ -1036,7 +1101,9 @@ function mergeLiveSubagentStates(subagents, liveSummaries) {
   subagents.sort((a, b) => {
     const aActive = ACTIVE_SUBAGENT_STATES.has(a.state);
     const bActive = ACTIVE_SUBAGENT_STATES.has(b.state);
-    if (aActive !== bActive) return aActive ? -1 : 1;
+    const aTier = aActive ? 0 : (Number(a.background_tasks_running || 0) > 0 ? 1 : 2);
+    const bTier = bActive ? 0 : (Number(b.background_tasks_running || 0) > 0 ? 1 : 2);
+    if (aTier !== bTier) return aTier - bTier;
     const aTs = aActive ? (a.created_at || 0) : (a.last_active_at || a.created_at || 0);
     const bTs = bActive ? (b.created_at || 0) : (b.last_active_at || b.created_at || 0);
     if (bTs !== aTs) return bTs - aTs;
@@ -1056,9 +1123,10 @@ async function computeReport(conversationId, workspaceUri, targetId) {
   if (!existsSync(db)) {
     return { error: 'no-database' };
   }
-  const [, liveSummaries] = await Promise.all([
+  const [, liveSummaries, liveBg] = await Promise.all([
     refreshCatalog(),
     fetchLiveTrajectorySummaries(),
+    fetchLiveBackgroundTaskCounts(),
   ]);
   const workspace = workspacePath(workspaceUri);
   const cached = cache.get(activeId);
@@ -1067,9 +1135,11 @@ async function computeReport(conversationId, workspaceUri, targetId) {
   const walStamp = fileStamp(`${db}-wal`);
   const scriptStamp = fileStamp(SCRIPT);
   const catalogStamp = fileStamp(CATALOG_PATH);
-  const { dbSig: subDbSig, liveSig: subLiveSig } = subagentCacheSignatures(activeId, liveSummaries, cached?.baseReport?.subagents || cached?.report?.subagents);
+  const cachedSubagents = cached?.baseReport?.subagents || cached?.report?.subagents;
+  const { dbSig: subDbSig, liveSig: subLiveSig } = subagentCacheSignatures(activeId, liveSummaries, cachedSubagents);
+  const bgSig = liveBgSignature(activeId, liveBg, liveSummaries, cachedSubagents);
   const baseKey = [dbStamp, walStamp, scriptStamp, workspace, catalogStamp, subDbSig].join('|');
-  const fullKey = [baseKey, activeLiveSig, subLiveSig, hostId].join('|');
+  const fullKey = [baseKey, activeLiveSig, subLiveSig, bgSig, hostId].join('|');
   if (cached && cached.key === fullKey) {
     return { ...cached.report, hookConfig: readHookConfig() };
   }
@@ -1086,11 +1156,13 @@ async function computeReport(conversationId, workspaceUri, targetId) {
       workspace,
     });
     const nextSubSigs = subagentCacheSignatures(activeId, liveSummaries, baseParsed.subagents);
+    const nextBgSig = liveBgSignature(activeId, liveBg, liveSummaries, baseParsed.subagents);
     storedBaseKey = [dbStamp, walStamp, scriptStamp, workspace, catalogStamp, nextSubSigs.dbSig].join('|');
-    storedFullKey = [storedBaseKey, activeLiveSig, nextSubSigs.liveSig, hostId].join('|');
+    storedFullKey = [storedBaseKey, activeLiveSig, nextSubSigs.liveSig, nextBgSig, hostId].join('|');
   }
 
   const parsed = structuredClone(baseParsed);
+  applyLiveBackgroundTaskCounts(parsed, activeId, liveBg, liveSummaries);
   mergeLiveSubagentStates(parsed.subagents, liveSummaries);
   const isChildOfHost =
     hostId &&

@@ -98,8 +98,8 @@
     gap: 8px;
     font-size: 11.5px;
     color: var(--fg);
-    margin-bottom: 5px;
-    padding: 4px 7px;
+    margin-bottom: 6px;
+    padding: 4px 8px;
     border: 1px solid color-mix(in srgb, var(--c-bg) 40%, transparent);
     border-radius: 6px;
     background: color-mix(in srgb, var(--c-bg) 8%, transparent);
@@ -915,15 +915,14 @@
   function activitySection(r) {
     const steps = Array.isArray(r.recent_steps) ? r.recent_steps : [];
     const totalRaw = Number(r.step_count || 0);
-    if (!totalRaw && !steps.length) return '';
-    const state = r.state || 'idle';
     const bgCount = Number(r.background_tasks_running || 0);
+    if (!totalRaw && !steps.length && !bgCount) return '';
+    const state = r.state || 'idle';
     const dotCls = (state === 'idle' && bgCount > 0) ? 'bg-active' : state;
     const stateLabel = STATE_LABELS[state] || state;
     const dur = fmtDur(r.duration_seconds);
     const metaParts = [];
     if (state === 'error' || state === 'canceled' || state === 'starting') metaParts.push(stateLabel);
-    if (bgCount > 0) metaParts.push(`BG ×${bgCount}`);
     if (r.observed_step_count) metaParts.push(`${r.observed_step_count} turns`);
     metaParts.push(`${totalRaw} steps`);
     if (dur) metaParts.push(dur);
@@ -953,6 +952,7 @@
         <h2><span class="state-dot ${esc(dotCls)}" aria-hidden="true"></span><span>Activity</span><span class="hint num">${esc(metaParts.join(' · '))}</span></h2>
         <div class="pills act-pills num" role="group" aria-label="Visible activity steps">${limitPills}</div>
       </div>
+      ${bgLine(r)}
       <div class="act-card">
         ${visibleSteps.length ? `<ul class="act-steps">${visibleSteps.map((st) => stepItem(st)).join('')}</ul>` : `<div class="act-empty">${esc(emptyText)}</div>`}
         ${toggleBtn}
@@ -1193,7 +1193,6 @@
         <span class="of">/ ${limit ? fmtTok(limit) : 'Unknown'} tokens</span>
         ${limit ? `<span class="pct num">${r.used_pct.toFixed(1)}%</span>` : ''}
       </div>
-      ${bgLine(r)}
       ${budgetLine(r)}
       ${cacheLine(r)}
       ${tpsLine(r)}

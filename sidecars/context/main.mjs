@@ -491,8 +491,7 @@ export function evaluateLifecycleHook(eventType, payload, options = {}) {
         injectSteps: [
           {
             ephemeralMessage:
-              `[Context Usage] 🚨 请求预算已达压缩阈值：${fmtTok(info.budgetUsedTokens)} / ${fmtTok(info.requestBudget)} (${pct.toFixed(1)}%)。` +
-              '系统将在进入下一回合或下一步工具调用前（PreInvocation）立即触发自动 Compaction。若有关键中间结论请确保已落盘或向用户交代。',
+              `[Context Usage] 请求预算已达压缩阈值：${fmtTok(info.budgetUsedTokens)} / ${fmtTok(info.requestBudget)} (${pct.toFixed(1)}%)，即将自动压缩上下文（无需中断当前任务）。`,
           },
         ],
       };
@@ -502,8 +501,8 @@ export function evaluateLifecycleHook(eventType, payload, options = {}) {
         injectSteps: [
           {
             ephemeralMessage:
-              `[Context Usage] ⚠️ 请求预算已逼近压缩临界线：${fmtTok(info.budgetUsedTokens)} / ${fmtTok(info.requestBudget)} (${pct.toFixed(1)}%)，` +
-              `距离触发自动 Compaction 仅剩约 ${fmtTok(remaining)} tokens。若处于多步工具循环中，建议尽快收尾当前阶段或将重要状态写入 Artifact。`,
+              `[Context Usage] 请求预算接近压缩阈值：${fmtTok(info.budgetUsedTokens)} / ${fmtTok(info.requestBudget)} (${pct.toFixed(1)}%)，` +
+              `距自动压缩剩余约 ${fmtTok(remaining)} tokens（仅作状态参考，无需中断当前任务）。`,
           },
         ],
       };
@@ -513,8 +512,8 @@ export function evaluateLifecycleHook(eventType, payload, options = {}) {
         injectSteps: [
           {
             ephemeralMessage:
-              `[Context Usage] 请求预算已进入高水位：${fmtTok(info.budgetUsedTokens)} / ${fmtTok(info.requestBudget)} (${pct.toFixed(1)}%)，` +
-              `距离触发自动 Compaction 剩余约 ${fmtTok(remaining)} tokens。请注意精简后续大文件读取或命令输出。`,
+              `[Context Usage] 请求预算高水位：${fmtTok(info.budgetUsedTokens)} / ${fmtTok(info.requestBudget)} (${pct.toFixed(1)}%)，` +
+              `距自动压缩剩余约 ${fmtTok(remaining)} tokens。`,
           },
         ],
       };

@@ -1514,6 +1514,133 @@ class ReportTest(unittest.TestCase):
         finally:
             os.scandir = orig_scandir
 
+    def test_slim_payload_expand_and_main_mjs_view_shaping(self):
+        self.db.close()
+        conv_dir = self.home / "antigravity" / "conversations"
+        conv_dir.mkdir(parents=True)
+        main_id = "10000000-0000-4000-8000-000000000000"
+        main_path = conv_dir / f"{main_id}.db"
+        m_db = ConversationDB(main_path)
+        m_db.step(USER_INPUT, metadata=f(1, ts_pb(1000.0)), payload_field=P_USER, payload=user_input("fan out"))
+        m_db.generation([group(1, 200), group(7, 100, ("0: USER_INPUT", 100))], max_context=256_000)
+        m_db.close()
+
+        sub_ids = [f"20000000-0000-4000-8000-{i:012d}" for i in range(20)]
+        for i, sid in enumerate(sub_ids):
+            sdb = ConversationDB(conv_dir / f"{sid}.db")
+            sdb.trajectory_meta(parent_id=main_id, root_id=main_id, role=f"S{i}", type_name="research", created_at=100 + i)
+            sdb.step(
+                GENERIC,
+                metadata=m(f(1, ts_pb(100.0 + i)), f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": f"/repo/s{i}.py"}))))),
+            )
+            sdb.executor_meta(term_reason=4, last_step_idx=0)
+            sdb.close()
+
+        # 1. Python build_report: include_text=False omits text, strips omitted steps without mutating cache
+        cache = context_report.ReportCache()
+        p_slim, *_ = context_report.build_report(main_path, cache=cache, include_text=False, subagent_steps_limit=1)
+        self.assertNotIn("text", p_slim)
+        self.assertEqual(len(p_slim["subagents"]), 20)
+        self.assertTrue(p_slim["subagents"][0]["recent_steps"])
+        self.assertNotIn("recent_steps_omitted", p_slim["subagents"][0])
+        oldest_id = p_slim["subagents"][-1]["conversation_id"]
+        self.assertEqual(p_slim["subagents"][-1]["recent_steps"], [])
+        self.assertTrue(p_slim["subagents"][-1]["recent_steps_omitted"])
+        # Underlying ReportCache entry MUST keep full recent_steps
+        self.assertTrue(cache.subagent_summaries[oldest_id][1]["recent_steps"])
+
+        # expand_subagent_ids restores recent_steps on the requested historical subagent
+        p_exp, *_ = context_report.build_report(
+            main_path, cache=cache, include_text=False, subagent_steps_limit=1, expand_subagent_ids=[oldest_id],
+        )
+        self.assertTrue(p_exp["subagents"][-1]["recent_steps"])
+        self.assertNotIn("recent_steps_omitted", p_exp["subagents"][-1])
+
+        # 2. Node main.mjs report(): collapsed/all shaping, subagents_summary, report_version short-circuit,
+        #    config invalidation, expand on omitted subagent, and format='text' on-demand copy
+        main_mjs = SCRIPT.parent / "main.mjs"
+        js_code = (
+            f"import {{ report, stopReportWorker, writeHookConfig }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const mainId = {json.dumps(main_id)};\n"
+            f"const oldestId = {json.dumps(oldest_id)};\n"
+            "const collapsed = await report(mainId, '', '');\n"
+            "const unchanged = await report(mainId, '', '', { v: collapsed.report_version });\n"
+            "writeHookConfig({ agentAlert: 'off' });\n"
+            "const afterCfg = await report(mainId, '', '', { v: collapsed.report_version });\n"
+            "const all = await report(mainId, '', '', { subagents: 'all' });\n"
+            "const expanded = await report(mainId, '', '', { expand: oldestId });\n"
+            "const expandedHit = await report(mainId, '', '', { expand: oldestId, v: expanded.report_version });\n"
+            "const txt = await report(mainId, '', '', { format: 'text' });\n"
+            "stopReportWorker();\n"
+            "console.log(JSON.stringify({\n"
+            "  collapsedHasText: 'text' in collapsed,\n"
+            "  collapsedLen: collapsed.subagents.length,\n"
+            "  collapsedSummary: collapsed.subagents_summary,\n"
+            "  unchanged,\n"
+            "  afterCfgUnchanged: Boolean(afterCfg.unchanged),\n"
+            "  afterCfgAlert: afterCfg.hookConfig?.agentAlert,\n"
+            "  allLen: all.subagents.length,\n"
+            "  allOldestOmitted: Boolean(all.subagents.find((s) => s.conversation_id === oldestId)?.recent_steps_omitted),\n"
+            "  expOldest: expanded.subagents.find((s) => s.conversation_id === oldestId),\n"
+            "  expandedHit,\n"
+            "  txtStarts: (txt.text || '').startsWith('└ Context Usage'),\n"
+            "  txtHasSubagents: (txt.text || '').includes('Subagents (20)'),\n"
+            "}));\n"
+        )
+        node_env = dict(os.environ, ANTIGRAVITY_GEMINI_DIR=str(self.home))
+        out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_code], text=True, env=node_env))
+        self.assertFalse(out["collapsedHasText"])
+        self.assertEqual(out["collapsedLen"], 3)
+        self.assertEqual(out["collapsedSummary"]["total"], 20)
+        self.assertEqual(out["collapsedSummary"]["active"], 0)
+        self.assertTrue(out["unchanged"]["unchanged"])
+        self.assertTrue(out["unchanged"]["report_version"])
+        self.assertFalse(out["afterCfgUnchanged"])
+        self.assertEqual(out["afterCfgAlert"], "off")
+        self.assertEqual(out["allLen"], 20)
+        self.assertTrue(out["allOldestOmitted"])
+        self.assertTrue(out["expOldest"]["recent_steps"])
+        self.assertFalse(bool(out["expOldest"].get("recent_steps_omitted")))
+        self.assertTrue(out["expandedHit"]["unchanged"])
+        self.assertTrue(out["txtStarts"])
+        self.assertTrue(out["txtHasSubagents"])
+
+        # 3. Regression: subagentCacheSignatures detects DB changes on resumed/live-BG/post-transition subagents within 30s TTL
+        sub_db_path = conv_dir / f"{oldest_id}.db"
+        js_memo = (
+            f"import fs from 'node:fs';\n"
+            f"import {{ subagentCacheSignatures }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const mainId = {json.dumps(main_id)};\n"
+            f"const sid = {json.dumps(oldest_id)};\n"
+            f"const subDb = {json.dumps(str(sub_db_path))};\n"
+            "const cached = [{ conversation_id: sid, state: 'idle', background_tasks_running: 0, last_active_at: 100 }];\n"
+            "const idleLive = { [sid]: { status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 1 } };\n"
+            "const runLive = { [sid]: { status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 2 } };\n"
+            "const s1 = subagentCacheSignatures(mainId, idleLive, cached, { ok: true, counts: new Map() });\n"
+            "const bump = (extra) => { const st = fs.statSync(subDb); fs.utimesSync(subDb, st.atime, st.mtimeMs / 1000 + extra); };\n"
+            "bump(1);\n"
+            "const s2Throttled = subagentCacheSignatures(mainId, idleLive, cached, { ok: true, counts: new Map() });\n"
+            "const s3LiveBg = subagentCacheSignatures(mainId, idleLive, cached, { ok: true, counts: new Map([[sid, 1]]) });\n"
+            "bump(2);\n"
+            "const s4Running = subagentCacheSignatures(mainId, runLive, cached, { ok: true, counts: new Map() });\n"
+            "bump(3);\n"
+            "const s5JustIdled = subagentCacheSignatures(mainId, idleLive, cached, { ok: true, counts: new Map() });\n"
+            "bump(4);\n"
+            "const s6PostTransition = subagentCacheSignatures(mainId, idleLive, cached, { ok: true, counts: new Map() });\n"
+            "console.log(JSON.stringify({\n"
+            "  throttledEq: s1.dbSig === s2Throttled.dbSig,\n"
+            "  bgDetected: s3LiveBg.dbSig !== s1.dbSig,\n"
+            "  runDetected: s4Running.dbSig !== s3LiveBg.dbSig,\n"
+            "  idledDetected: s5JustIdled.dbSig !== s4Running.dbSig,\n"
+            "  postTransDetected: s6PostTransition.dbSig !== s5JustIdled.dbSig,\n"
+            "}));\n"
+        )
+        memo_out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_memo], text=True, env=node_env))
+        self.assertEqual(
+            memo_out,
+            {"throttledEq": True, "bgDetected": True, "runDetected": True, "idledDetected": True, "postTransDetected": True},
+        )
+
 
 class FormatTest(unittest.TestCase):
     def test_model_label(self):

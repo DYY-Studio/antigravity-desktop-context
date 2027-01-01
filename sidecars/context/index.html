@@ -590,6 +590,7 @@
   let targetId = params.get('targetId') || '';
   let report = null;
   let lastJson = '';
+  let lastVersion = '';
   let layoutOpen = false;
   let dragSectionId = '';
   let showAllMainSteps = false;
@@ -993,13 +994,12 @@
     </div>` : '';
 
     const steps = Array.isArray(s.recent_steps) ? [...s.recent_steps].reverse() : [];
+    const omitted = Boolean(s.recent_steps_omitted && !steps.length);
     const isOpen = openStepDetails.has(id) ? ' open' : '';
-    const stepsHtml = steps.length ? `
+    const stepsHtml = (steps.length || omitted) ? `
       <details class="sub-steps" data-sub-id="${esc(id)}"${isOpen}>
-        <summary>Recent steps (${steps.length})</summary>
-        <ul class="step-list">
-          ${steps.map((st) => stepItem(st)).join('')}
-        </ul>
+        <summary>${omitted ? 'Recent steps' : `Recent steps (${steps.length})`}</summary>
+        ${omitted ? '<div class="act-empty">Loading steps…</div>' : `<ul class="step-list">${steps.map((st) => stepItem(st)).join('')}</ul>`}
       </details>` : '';
 
     return `<li class="sub-card">
@@ -1037,24 +1037,26 @@
 
   function subagentsSection(r) {
     const list = Array.isArray(r.subagents) ? r.subagents : [];
-    if (!list.length) return '';
-    const activeCount = list.filter((s) => ACTIVE_STATES.has(s.state)).length;
-    const bgSubCount = list.filter((s) => Number(s.background_tasks_running || 0) > 0).length;
-    const reportedCount = list.filter((s) => s.state === 'reported').length;
-    const totalUsed = list.reduce((sum, s) => sum + (s.used_tokens || 0), 0);
+    const summary = r.subagents_summary || null;
+    const totalCount = summary ? Number(summary.total || 0) : list.length;
+    if (!totalCount && !list.length) return '';
+    const activeCount = summary ? Number(summary.active || 0) : list.filter((s) => ACTIVE_STATES.has(s.state)).length;
+    const bgSubCount = summary ? Number(summary.bg || 0) : list.filter((s) => Number(s.background_tasks_running || 0) > 0).length;
+    const reportedCount = summary ? Number(summary.reported || 0) : list.filter((s) => s.state === 'reported').length;
+    const totalUsed = summary ? Number(summary.total_used_tokens || 0) : list.reduce((sum, s) => sum + (s.used_tokens || 0), 0);
     const summaryParts = [];
     if (activeCount) summaryParts.push(`${activeCount} active`);
     if (bgSubCount) summaryParts.push(`${bgSubCount} bg`);
     if (reportedCount) summaryParts.push(`${reportedCount} reported`);
-    summaryParts.push(`${list.length} total`);
+    summaryParts.push(`${totalCount} total`);
     if (totalUsed) summaryParts.push(`${fmtTok(totalUsed)} ctx`);
     const visiblePriority = list.filter((s) => ACTIVE_STATES.has(s.state) || Number(s.background_tasks_running || 0) > 0).length;
     const collapsedLimit = Math.max(SUBAGENT_DEFAULT_LIMIT, visiblePriority);
-    const canCollapse = list.length > collapsedLimit;
+    const canCollapse = totalCount > collapsedLimit;
     const visibleList = !canCollapse || showAllSubagents ? list : list.slice(0, collapsedLimit);
-    const hiddenCount = list.length - visibleList.length;
+    const hiddenCount = Math.max(0, totalCount - visibleList.length);
     const toggleBtn = canCollapse
-      ? `<button type="button" class="sub-toggle num" data-action="toggle-subagents">${showAllSubagents ? 'Show less' : `Show all ${list.length} (${hiddenCount} more)`}</button>`
+      ? `<button type="button" class="sub-toggle num" data-action="toggle-subagents">${showAllSubagents ? 'Show less' : `Show all ${totalCount} (${hiddenCount} more)`}</button>`
       : '';
     return `<section>
       <h2>Subagents <span class="hint num">${esc(summaryParts.join(' · '))}</span></h2>
@@ -1258,7 +1260,13 @@
     }
     if (action === 'toggle-subagents') {
       showAllSubagents = !showAllSubagents;
-      if (report) render(report);
+      lastVersion = '';
+      const totalCount = report?.subagents_summary?.total ?? report?.subagents?.length ?? 0;
+      if (showAllSubagents && report && report.subagents.length < totalCount) {
+        refresh();
+      } else if (report) {
+        render(report);
+      }
       return;
     }
     if (action === 'inspect') {
@@ -1266,6 +1274,7 @@
       showAllMainSteps = false;
       showAllSubagents = false;
       lastJson = '';
+      lastVersion = '';
       refresh();
     } else if (action === 'open-chat' && id) {
       if (window.sidecar?.ui?.toggleConversation) {
@@ -1341,34 +1350,88 @@
     if (det && det.matches('details.sub-steps')) {
       const id = det.dataset.subId;
       if (!id) return;
-      if (det.open) openStepDetails.add(id);
-      else openStepDetails.delete(id);
+      if (det.open) {
+        const wasOpen = openStepDetails.has(id);
+        openStepDetails.add(id);
+        if (!wasOpen) {
+          const sub = report?.subagents?.find((s) => s.conversation_id === id);
+          if (sub && sub.recent_steps_omitted) {
+            lastVersion = '';
+            refresh();
+          }
+        }
+      } else {
+        openStepDetails.delete(id);
+      }
     }
   }, true);
 
   function showMessage(text) {
     report = null;
     lastJson = '';
+    lastVersion = '';
     main.innerHTML = `<p class="empty">${esc(text)}</p>`;
   }
 
   async function copy(btn) {
     if (!report) return;
+    const getCopyBtn = () => document.getElementById('copy') || btn;
+    const fetchText = async () => {
+      if (report?.text) return report.text;
+      const qs = new URLSearchParams({ conversationId, workspace, format: 'text' });
+      if (targetId) qs.set('targetId', targetId);
+      const res = await doFetch(`/api/report?${qs}`);
+      const data = await res.json();
+      if (!data?.text) throw new Error(data?.message || data?.error || 'empty report');
+      return data.text;
+    };
+    let textPromise;
     try {
-      await navigator.clipboard.writeText(report.text);
+      if (!report.text) {
+        const curBtn = getCopyBtn();
+        curBtn.disabled = true;
+        curBtn.textContent = 'Copying…';
+      }
+      textPromise = fetchText();
+      let copied = false;
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        const blobPromise = textPromise.then((t) => new Blob([t], { type: 'text/plain' }));
+        blobPromise.catch(() => {});
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blobPromise })]);
+          copied = true;
+        } catch {
+          // Fall back to writeText / execCommand below (or rethrow fetch error via await textPromise).
+        }
+      }
+      if (!copied) {
+        const text = await textPromise;
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand('copy');
+          ta.remove();
+          if (!ok) throw new Error('copy rejected');
+        }
+      }
+      const doneBtn = getCopyBtn();
+      doneBtn.disabled = false;
+      doneBtn.textContent = 'Copied';
     } catch {
-      const ta = document.createElement('textarea');
-      ta.value = report.text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      ta.remove();
+      if (textPromise) textPromise.catch(() => {});
+      const failBtn = getCopyBtn();
+      failBtn.disabled = false;
+      failBtn.textContent = 'Copy failed';
     }
-    btn.textContent = 'Copied';
-    setTimeout(() => { btn.textContent = 'Copy as text'; }, 1500);
+    setTimeout(() => { getCopyBtn().textContent = 'Copy as text'; }, 1500);
   }
 
   async function updateHookConfig(patch) {
+    lastVersion = '';
     if (report) {
       report.hookConfig = { ...(report.hookConfig || {}), ...patch };
       lastJson = JSON.stringify(report);
@@ -1386,7 +1449,9 @@
         lastJson = JSON.stringify(report);
         render(report);
       }
-    } catch { /* next poll will resync */ }
+    } catch {
+      lastVersion = '';
+    }
   }
 
   let pollTimer = null;
@@ -1432,15 +1497,28 @@
     refreshing = true;
     const reqTarget = targetId;
     const reqWorkspace = workspace;
+    const reqShowAll = showAllSubagents;
+    const reqExpand = openStepDetails.size ? Array.from(openStepDetails).sort().join(',') : '';
     try {
       const qs = new URLSearchParams({ conversationId, workspace: reqWorkspace });
       if (reqTarget) qs.set('targetId', reqTarget);
+      if (lastVersion) qs.set('v', lastVersion);
+      if (reqShowAll) qs.set('subagents', 'all');
+      if (reqExpand) qs.set('expand', reqExpand);
       const res = await doFetch(`/api/report?${qs}`);
       const data = await res.json();
-      if (reqTarget !== targetId || reqWorkspace !== workspace) return;
+      const curExpand = openStepDetails.size ? Array.from(openStepDetails).sort().join(',') : '';
+      if (reqTarget !== targetId || reqWorkspace !== workspace || reqShowAll !== showAllSubagents || reqExpand !== curExpand) return;
       if (data.error === 'no-conversation') return showMessage('Open a conversation to see its context usage.');
       if (data.error === 'no-database') return showMessage('This conversation has no saved data yet. Send a message first.');
       if (data.error) return showMessage(`Couldn't read this conversation: ${data.message || data.error}`);
+      if (data.unchanged === true) {
+        if (data.report_version) lastVersion = data.report_version;
+        const dot = document.querySelector('.live');
+        if (dot) dot.classList.add('on');
+        return;
+      }
+      lastVersion = data.report_version || '';
       const json = JSON.stringify(data);
       if (json === lastJson) return;
       lastJson = json;
@@ -1478,7 +1556,7 @@
       const uris = await window.sidecar.getWorkspaceUris();
       workspace = uris[0] || '';
       window.sidecar.onWorkspaceChange((next) => {
-        if ((next[0] || '') !== workspace) { workspace = next[0] || ''; lastJson = ''; refresh(); }
+        if ((next[0] || '') !== workspace) { workspace = next[0] || ''; lastJson = ''; lastVersion = ''; refresh(); }
       });
     }
     refresh();

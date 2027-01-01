@@ -3070,6 +3070,9 @@ def build_report(
     model_catalog_path: str | None = None,
     cache: ReportCache | None = None,
     extra_subagent_ids: list[str] | set[str] | None = None,
+    include_text: bool = True,
+    subagent_steps_limit: int | None = None,
+    expand_subagent_ids: list[str] | set[str] | None = None,
 ) -> tuple[dict, dict, str, list[tuple[str, int]], list[dict]]:
     conv_id = db_path.stem
     conv_entry = None
@@ -3140,6 +3143,30 @@ def build_report(
     req_budget = request_budget(gen)
     budget_used = effective_budget_tokens(steps, gen, st)
     total_bg_tasks = own_bg_tasks + sum(int(s.get("background_tasks_running") or 0) for s in subagents)
+    if subagent_steps_limit is not None:
+        keep_n = max(0, subagent_steps_limit)
+        expand_set = (
+            {sid for sid in expand_subagent_ids if isinstance(sid, str) and sid}
+            if isinstance(expand_subagent_ids, (list, tuple, set))
+            else set()
+        )
+        out_subagents = []
+        for idx_s, s in enumerate(subagents):
+            keep_steps = (
+                idx_s < keep_n
+                or s.get("state") in ACTIVE_SUBAGENT_STATES
+                or int(s.get("background_tasks_running") or 0) > 0
+                or s.get("conversation_id") in expand_set
+            )
+            if keep_steps or not s.get("recent_steps"):
+                out_subagents.append(s)
+            else:
+                slim = dict(s)
+                slim["recent_steps"] = []
+                slim["recent_steps_omitted"] = True
+                out_subagents.append(slim)
+    else:
+        out_subagents = subagents
     payload = {
         "conversation_id": conv_id,
         "parent_conversation_id": lineage["parent_conversation_id"],
@@ -3165,7 +3192,6 @@ def build_report(
         "heading": stats_heading(st),
         "grid_segments": grid_segments(st),
         "checkpoint_view": checkpoint_view(st),
-        "text": render(st, model, system_files, width, False, subagents, background_tasks_running=total_bg_tasks),
         "model_id": model_id(gen),
         "request_budget_tokens": req_budget,
         "budget_used_tokens": budget_used,
@@ -3190,8 +3216,10 @@ def build_report(
         "artifact_files": [{"path": p, "tokens": t} for p, t in st["artifact_files"]],
         "skill_files": [{"path": p, "tokens": t} for p, t in st["skill_files"]],
         "system_files": [{"path": p} for p, _ in system_files],
-        "subagents": subagents,
+        "subagents": out_subagents,
     }
+    if include_text:
+        payload["text"] = render(st, model, system_files, width, False, subagents, background_tasks_running=total_bg_tasks)
     return payload, st, model, system_files, subagents
 
 
@@ -3213,6 +3241,14 @@ def run_worker():
             db_path = Path(db_str).expanduser()
             if not db_path.is_file():
                 raise FileNotFoundError(f"Conversation database not found: {db_path}")
+            raw_steps_limit = req.get("subagent_steps_limit")
+            subagent_steps_limit = None if raw_steps_limit is None else max(0, int(raw_steps_limit))
+            expand_raw = req.get("expand_subagent_ids")
+            expand_subagent_ids = (
+                [sid for sid in expand_raw if isinstance(sid, str) and sid]
+                if isinstance(expand_raw, (list, tuple, set))
+                else None
+            )
             payload, _, _, _, _ = build_report(
                 db_path=db_path,
                 workspace=req.get("workspace") or None,
@@ -3222,6 +3258,9 @@ def run_worker():
                 model_catalog_path=req.get("model_catalog") or None,
                 cache=cache,
                 extra_subagent_ids=req.get("known_subagent_ids") or None,
+                include_text=bool(req.get("include_text", True)),
+                subagent_steps_limit=subagent_steps_limit,
+                expand_subagent_ids=expand_subagent_ids,
             )
             resp = {"id": req_id, "ok": True, "result": payload}
         except Exception as exc:

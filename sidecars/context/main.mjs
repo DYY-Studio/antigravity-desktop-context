@@ -6,6 +6,7 @@
 // catalog (GetAvailableModels), like the agy CLI.
 
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -294,9 +295,12 @@ export function inspectConversationBudget(conversationId, dbPathOverride = '') {
   if (!dbPath || !existsSync(dbPath)) return null;
 
   let db;
+  let inTx = false;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    const rows = db.prepare('SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx').all();
+    db.exec('BEGIN DEFERRED');
+    inTx = true;
+
     const genRow = db.prepare('SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1').get();
     const gen = genRow?.data ? new WireMsg(genRow.data) : null;
 
@@ -317,23 +321,34 @@ export function inspectConversationBudget(conversationId, dbPathOverride = '') {
       return { requestBudget: 0, limitTokens, budgetUsedTokens: 0, checkpointCount: 0, lastCheckpoint: null };
     }
 
-    let ckptPos = -1;
+    const ckRows = db.prepare('SELECT idx, status FROM steps WHERE step_type = 23 ORDER BY idx').all();
+    const loadStepStmt = db.prepare('SELECT idx, step_type, status, metadata, step_payload FROM steps WHERE idx = ?');
     let checkpointCount = 0;
+    let lastCkIdx = -1;
     let lastCheckpoint = null;
-    const decoded = rows.map((r, pos) => {
-      const pb = new WireMsg(r.step_payload);
-      const type = pb.has(1) ? pb.int(1) : Number(r.step_type || 0);
-      const status = pb.has(4) ? pb.int(4) : Number(r.status || 0);
-      const md = pb.msg(5) || new WireMsg(r.metadata);
-      const ck = pb.msg(30);
-      if (ck && status === 3) {
-        ckptPos = pos;
+    for (let i = ckRows.length - 1; i >= 0; i--) {
+      const r = ckRows[i];
+      const colStatus = Number(r.status || 0);
+      if (colStatus !== 3 && colStatus !== 0) continue;
+      if (colStatus === 3 && lastCkIdx >= 0) {
         checkpointCount += 1;
+        continue;
+      }
+      const row = loadStepStmt.get(r.idx);
+      const pb = new WireMsg(row?.step_payload);
+      const pbStatus = pb.has(4) ? pb.int(4) : colStatus;
+      const ck = pb.msg(30);
+      if (!ck || pbStatus !== 3) continue;
+      checkpointCount += 1;
+      if (lastCkIdx < 0) {
+        lastCkIdx = Number(row.idx);
+        const md = pb.msg(5) || new WireMsg(row.metadata);
         const u = md.msg(9);
         const preTokens = u ? u.int(2) + u.int(5) + u.int(6) : 0;
+        const posRow = db.prepare('SELECT COUNT(*) AS cnt FROM steps WHERE idx < ?').get(lastCkIdx);
         lastCheckpoint = {
-          pos,
-          stepIndex: Number(r.idx ?? pos),
+          pos: Number(posRow?.cnt || 0),
+          stepIndex: lastCkIdx,
           index: ck.int(1),
           start: ck.int(11),
           end: ck.int(12),
@@ -341,35 +356,42 @@ export function inspectConversationBudget(conversationId, dbPathOverride = '') {
           summaryTokens: checkpointSummaryTokens(pb, md),
         };
       }
-      return { pos, idx: Number(r.idx ?? pos), type, status, pb, md, ck };
-    });
+    }
 
-    let posLast = -1;
+    let posLastIdx = -1;
     let prefixTok = 0;
-    for (let i = decoded.length - 1; i > ckptPos; i--) {
-      const s = decoded[i];
-      if (!s.pb.has(20) && s.type !== 15) continue;
-      const u = s.md.msg(9);
+    const prStmt = db.prepare(
+      'SELECT idx, step_type, status, metadata, step_payload FROM steps ' +
+      'WHERE idx > ? AND step_type = 15 ORDER BY idx DESC'
+    );
+    for (const r of prStmt.iterate(lastCkIdx)) {
+      const pb = new WireMsg(r.step_payload);
+      const md = pb.msg(5) || new WireMsg(r.metadata);
+      const u = md.msg(9);
       if (!u) continue;
       const inp = u.int(2);
       const outTok = u.int(3);
       const cacheR = u.int(5);
       const cacheW = u.int(6);
       if (inp + cacheR + cacheW > 0) {
-        posLast = i;
+        posLastIdx = Number(r.idx);
         prefixTok = inp + cacheR + cacheW + outTok;
         break;
       }
     }
 
     let budgetUsedTokens = 0;
-    if (posLast >= 0) {
+    const tailStmt = db.prepare(
+      'SELECT idx, step_type, status, metadata, step_payload FROM steps WHERE idx > ? ORDER BY idx'
+    );
+    if (posLastIdx >= 0) {
       let deltaTok = 0;
-      for (let i = posLast + 1; i < decoded.length; i++) {
-        const s = decoded[i];
-        if (s.ck) continue;
-        const u = s.md.msg(9);
-        deltaTok += u && u.int(3) > 0 ? u.int(3) : estimatePostTurnStepTokens(s.pb, s.md);
+      for (const r of tailStmt.iterate(posLastIdx)) {
+        const pb = new WireMsg(r.step_payload);
+        if (pb.msg(30)) continue;
+        const md = pb.msg(5) || new WireMsg(r.metadata);
+        const u = md.msg(9);
+        deltaTok += u && u.int(3) > 0 ? u.int(3) : estimatePostTurnStepTokens(pb, md);
       }
       budgetUsedTokens = prefixTok + deltaTok;
     } else {
@@ -378,15 +400,15 @@ export function inspectConversationBudget(conversationId, dbPathOverride = '') {
       const breakdown = cwm ? cwm.msg(3) : null;
       if (breakdown) {
         for (const g of breakdown.msgs(1)) {
-          const gtype = g.int(2);
-          if (gtype !== 7) sysTok += g.int(4, true);
+          if (g.int(2) !== 7) sysTok += g.int(4, true);
         }
       }
       let postCkTok = lastCheckpoint ? lastCheckpoint.summaryTokens : 0;
-      for (let i = ckptPos + 1; i < decoded.length; i++) {
-        const s = decoded[i];
-        if (s.ck) continue;
-        postCkTok += estimatePostTurnStepTokens(s.pb, s.md);
+      for (const r of tailStmt.iterate(lastCkIdx)) {
+        const pb = new WireMsg(r.step_payload);
+        if (pb.msg(30)) continue;
+        const md = pb.msg(5) || new WireMsg(r.metadata);
+        postCkTok += estimatePostTurnStepTokens(pb, md);
       }
       budgetUsedTokens = sysTok + postCkTok;
     }
@@ -402,6 +424,11 @@ export function inspectConversationBudget(conversationId, dbPathOverride = '') {
   } catch {
     return null;
   } finally {
+    if (inTx) {
+      try { db?.exec('COMMIT'); } catch {
+        try { db?.exec('ROLLBACK'); } catch { /* ignore */ }
+      }
+    }
     try { db?.close(); } catch { /* ignore */ }
   }
 }
@@ -900,30 +927,160 @@ export function applyLiveBackgroundTaskCounts(target, activeId, liveBg, liveSumm
   target.background_tasks_source = 'live';
 }
 
-function subagentCacheSignatures(activeId, liveSummaries, cachedSubagents) {
-  const ids = new Set();
+const ACTIVE_SUBAGENT_STATES = new Set(['running', 'generating', 'waiting_ttft', 'retrying', 'compacting', 'starting']);
+const SUBAGENT_DEFAULT_LIMIT = 3;
+const SUBAGENT_STEPS_LIMIT = 16;
+const MAX_EXPANDED_IDS = 32;
+const SUBAGENT_STAT_TTL_MS = 30_000;
+const SUBAGENT_RECENT_ACTIVE_MS = 60_000;
+const SUBAGENT_STAT_MEMO_MAX = 4096;
+const subagentStatMemo = new Map(); // subId -> { checkedAt, dbStamp, liveSig, liveChangedAt }
+
+function parseExpandIds(raw) {
+  const items = Array.isArray(raw)
+    ? raw
+    : (typeof raw === 'string' && raw.trim() ? raw.split(',') : []);
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    const id = typeof item === 'string' ? item.trim() : '';
+    if (!id || !UUID.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= MAX_EXPANDED_IDS) break;
+  }
+  return out.sort();
+}
+
+function configStamp() {
+  try {
+    const s = statSync(CONFIG_PATH);
+    return `${s.mtimeMs}:${s.size}:${s.ino}`;
+  } catch {
+    return '-';
+  }
+}
+
+function rememberSubagentStat(id, now, stamp, liveSig, liveChangedAt = 0) {
+  subagentStatMemo.delete(id);
+  subagentStatMemo.set(id, { checkedAt: now, dbStamp: stamp, liveSig, liveChangedAt });
+  if (subagentStatMemo.size > SUBAGENT_STAT_MEMO_MAX) {
+    const oldest = subagentStatMemo.keys().next().value;
+    if (oldest) subagentStatMemo.delete(oldest);
+  }
+}
+
+export function subagentCacheSignatures(activeId, liveSummaries, cachedSubagents, liveBg = null) {
+  const now = Date.now();
+  const byId = new Map();
   if (Array.isArray(cachedSubagents)) {
     for (const s of cachedSubagents) {
-      if (s?.conversation_id) ids.add(s.conversation_id);
+      if (s?.conversation_id && s.conversation_id !== activeId) byId.set(s.conversation_id, s);
     }
   }
-  for (const [id, info] of Object.entries(liveSummaries)) {
+  for (const [id, info] of Object.entries(liveSummaries || {})) {
+    if (id === activeId) continue;
     const meta = info?.trajectoryMetadata;
     if (meta?.parentConversationId === activeId || meta?.rootConversationId === activeId) {
-      ids.add(id);
+      if (!byId.has(id)) byId.set(id, null);
     }
   }
   const dbParts = [];
   const liveParts = [];
-  for (const id of Array.from(ids).sort()) {
-    const subDb = join(CONVERSATIONS, `${id}.db`);
-    dbParts.push(`${id}@${fileStamp(subDb)}@${fileStamp(`${subDb}-wal`)}`);
-    liveParts.push(`${id}@${liveTrajectorySig(liveSummaries[id])}`);
+  const stamps = new Map();
+  for (const id of Array.from(byId.keys()).sort()) {
+    const s = byId.get(id);
+    const liveInfo = liveSummaries?.[id];
+    const liveSig = liveTrajectorySig(liveInfo);
+    const memo = subagentStatMemo.get(id);
+    const liveChanged = Boolean(memo && memo.liveSig !== liveSig);
+    const nextLiveChangedAt = !memo ? 0 : (liveChanged ? now : (memo.liveChangedAt || 0));
+    const isHot = Boolean(
+      !s ||
+      !memo ||
+      ACTIVE_SUBAGENT_STATES.has(s.state) ||
+      Number(s.background_tasks_running || 0) > 0 ||
+      liveInfo?.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+      (liveBg?.ok && (liveBg.counts.get(id) || 0) > 0) ||
+      (Number(s.last_active_at) > 0 && now - Number(s.last_active_at) * 1000 < SUBAGENT_RECENT_ACTIVE_MS) ||
+      liveChanged ||
+      (nextLiveChangedAt > 0 && now - nextLiveChangedAt < SUBAGENT_RECENT_ACTIVE_MS) ||
+      now - memo.checkedAt >= SUBAGENT_STAT_TTL_MS
+    );
+    let stamp;
+    if (isHot) {
+      const subDb = join(CONVERSATIONS, `${id}.db`);
+      stamp = `${fileStamp(subDb)}@${fileStamp(`${subDb}-wal`)}`;
+      rememberSubagentStat(id, now, stamp, liveSig, nextLiveChangedAt);
+    } else {
+      stamp = memo.dbStamp;
+    }
+    stamps.set(id, stamp);
+    dbParts.push(`${id}@${stamp}`);
+    liveParts.push(`${id}@${liveSig}`);
   }
-  return { dbSig: dbParts.join(';'), liveSig: liveParts.join(';') };
+  return { dbSig: dbParts.join(';'), liveSig: liveParts.join(';'), stamps };
 }
 
-const ACTIVE_SUBAGENT_STATES = new Set(['running', 'generating', 'waiting_ttft', 'retrying', 'compacting', 'starting']);
+function computeSubagentsSummary(subagents) {
+  const list = Array.isArray(subagents) ? subagents : [];
+  let active = 0;
+  let bg = 0;
+  let reported = 0;
+  let totalUsed = 0;
+  for (const s of list) {
+    if (ACTIVE_SUBAGENT_STATES.has(s.state)) active += 1;
+    if (Number(s.background_tasks_running || 0) > 0) bg += 1;
+    if (s.state === 'reported') reported += 1;
+    totalUsed += Number(s.used_tokens || 0);
+  }
+  return {
+    total: list.length,
+    active,
+    bg,
+    reported,
+    total_used_tokens: totalUsed,
+  };
+}
+
+function computeReportVersion(activeId, storedFullKey, showAll, expandIds) {
+  return createHash('sha1')
+    .update(`${activeId}|${storedFullKey}|${configStamp()}|${showAll ? '1' : '0'}|${expandIds.join(',')}`)
+    .digest('hex')
+    .slice(0, 16);
+}
+
+function shapeReportView(fullReport, reportVersion, showAll, expandIds) {
+  const allSubs = Array.isArray(fullReport.subagents) ? fullReport.subagents : [];
+  const summary = fullReport.subagents_summary || computeSubagentsSummary(allSubs);
+  let viewSubs = allSubs;
+  if (!showAll && allSubs.length > SUBAGENT_DEFAULT_LIMIT) {
+    const expandSet = new Set(expandIds);
+    let priorityCount = 0;
+    for (const s of allSubs) {
+      if (ACTIVE_SUBAGENT_STATES.has(s.state) || Number(s.background_tasks_running || 0) > 0) {
+        priorityCount += 1;
+      }
+    }
+    const limit = Math.max(SUBAGENT_DEFAULT_LIMIT, priorityCount);
+    if (allSubs.length > limit) {
+      viewSubs = [];
+      for (let i = 0; i < allSubs.length; i++) {
+        if (i < limit || expandSet.has(allSubs[i].conversation_id)) {
+          viewSubs.push(allSubs[i]);
+        }
+      }
+    }
+  }
+  return {
+    ...fullReport,
+    subagents_summary: summary,
+    subagents: viewSubs,
+    hookConfig: readHookConfig(),
+    report_version: reportVersion,
+  };
+}
+
 const inflightStartMap = new Map();
 
 function clearInflightStarts(convId) {
@@ -1112,7 +1269,7 @@ function mergeLiveSubagentStates(subagents, liveSummaries) {
 
 const inflightReports = new Map();
 
-async function computeReport(conversationId, workspaceUri, targetId) {
+async function computeReport(conversationId, workspaceUri, targetId, options = {}) {
   const hostId = UUID.test(conversationId || '') ? conversationId : '';
   const activeId = UUID.test(targetId || '') ? targetId : hostId;
   if (!activeId) {
@@ -1122,6 +1279,11 @@ async function computeReport(conversationId, workspaceUri, targetId) {
   if (!existsSync(db)) {
     return { error: 'no-database' };
   }
+  const format = options.format === 'text' ? 'text' : '';
+  const showAll = options.subagents === 'all';
+  const expandIds = parseExpandIds(options.expand);
+  const clientVersion = typeof options.v === 'string' ? options.v.trim() : '';
+
   const [, liveSummaries, liveBg] = await Promise.all([
     refreshCatalog(),
     fetchLiveTrajectorySummaries(),
@@ -1129,35 +1291,97 @@ async function computeReport(conversationId, workspaceUri, targetId) {
   ]);
   const workspace = workspacePath(workspaceUri);
   const cached = cache.get(activeId);
+  const knownSubagentIds = [];
+  for (const [id, info] of Object.entries(liveSummaries || {})) {
+    if (id === activeId) continue;
+    const meta = info?.trajectoryMetadata;
+    if (meta?.parentConversationId === activeId || meta?.rootConversationId === activeId) {
+      knownSubagentIds.push(id);
+    }
+  }
+
+  if (format === 'text') {
+    const textParsed = await runReportWorker({
+      db,
+      model_catalog: existsSync(CATALOG_PATH) ? CATALOG_PATH : '',
+      workspace,
+      include_text: true,
+      subagent_steps_limit: 0,
+      known_subagent_ids: knownSubagentIds,
+    });
+    return { text: textParsed.text || '' };
+  }
+
   const activeLiveSig = liveTrajectorySig(liveSummaries[activeId]);
   const dbStamp = fileStamp(db);
   const walStamp = fileStamp(`${db}-wal`);
   const scriptStamp = fileStamp(SCRIPT);
   const catalogStamp = fileStamp(CATALOG_PATH);
-  const cachedSubagents = cached?.baseReport?.subagents || cached?.report?.subagents;
-  const { dbSig: subDbSig, liveSig: subLiveSig } = subagentCacheSignatures(activeId, liveSummaries, cachedSubagents);
+  const cachedSubagents = cached?.report?.subagents || cached?.baseReport?.subagents;
+  const prevSubSigs = subagentCacheSignatures(activeId, liveSummaries, cachedSubagents, liveBg);
   const bgSig = liveBgSignature(activeId, liveBg, liveSummaries, cachedSubagents);
-  const baseKey = [dbStamp, walStamp, scriptStamp, workspace, catalogStamp, subDbSig].join('|');
-  const fullKey = [baseKey, activeLiveSig, subLiveSig, bgSig, hostId].join('|');
-  if (cached && cached.key === fullKey) {
-    return { ...cached.report, hookConfig: readHookConfig() };
+  const baseKey = [dbStamp, walStamp, scriptStamp, workspace, catalogStamp, prevSubSigs.dbSig].join('|');
+  const fullKey = [baseKey, activeLiveSig, prevSubSigs.liveSig, bgSig, hostId].join('|');
+
+  const livePriorityIds = [];
+  for (const id of knownSubagentIds) {
+    if (
+      liveSummaries?.[id]?.status === 'CASCADE_RUN_STATUS_RUNNING' ||
+      (liveBg?.ok && (liveBg.counts.get(id) || 0) > 0)
+    ) {
+      livePriorityIds.push(id);
+    }
+  }
+  const needsExpand = Boolean(
+    cached?.baseReport &&
+    Array.isArray(cached.baseReport.subagents) &&
+    [...expandIds, ...livePriorityIds].some((id) => cached.baseReport.subagents.some((s) => s.conversation_id === id && s.recent_steps_omitted))
+  );
+  if (cached && cached.key === fullKey && !needsExpand) {
+    const reportVersion = computeReportVersion(activeId, cached.key, showAll, expandIds);
+    if (clientVersion && clientVersion === reportVersion) {
+      return { unchanged: true, report_version: reportVersion };
+    }
+    return shapeReportView(cached.report, reportVersion, showAll, expandIds);
   }
 
+  const prevExpanded = Array.isArray(cached?.expandedIds) ? cached.expandedIds : [];
+  const mergedExpandIds = parseExpandIds([...expandIds, ...prevExpanded]);
+  const workerExpandIds = parseExpandIds([...expandIds, ...livePriorityIds, ...prevExpanded]);
   let baseParsed;
   let storedBaseKey = baseKey;
   let storedFullKey = fullKey;
-  if (cached && cached.baseKey === baseKey && cached.baseReport) {
+  if (cached && cached.baseKey === baseKey && cached.baseReport && !needsExpand) {
     baseParsed = cached.baseReport;
   } else {
     baseParsed = await runReportWorker({
       db,
       model_catalog: existsSync(CATALOG_PATH) ? CATALOG_PATH : '',
       workspace,
-    });
-    const nextSubSigs = subagentCacheSignatures(activeId, liveSummaries, baseParsed.subagents);
+      include_text: false,
+      subagent_steps_limit: SUBAGENT_STEPS_LIMIT,
+      expand_subagent_ids: workerExpandIds,
+      known_subagent_ids: knownSubagentIds,
+      active_subagent_ids: livePriorityIds,
+    }, cached ? 20_000 : 45_000);
+    const nextIds = collectChildConversationIds(activeId, liveSummaries, baseParsed.subagents);
+    const nextDbParts = [];
+    const nextLiveParts = [];
+    const nowAfter = Date.now();
+    for (const id of Array.from(nextIds).sort()) {
+      let stamp = prevSubSigs.stamps.get(id);
+      const liveSig = liveTrajectorySig(liveSummaries[id]);
+      if (stamp === undefined) {
+        const subDb = join(CONVERSATIONS, `${id}.db`);
+        stamp = `${fileStamp(subDb)}@${fileStamp(`${subDb}-wal`)}`;
+        rememberSubagentStat(id, nowAfter, stamp, liveSig, 0);
+      }
+      nextDbParts.push(`${id}@${stamp}`);
+      nextLiveParts.push(`${id}@${liveSig}`);
+    }
     const nextBgSig = liveBgSignature(activeId, liveBg, liveSummaries, baseParsed.subagents);
-    storedBaseKey = [dbStamp, walStamp, scriptStamp, workspace, catalogStamp, nextSubSigs.dbSig].join('|');
-    storedFullKey = [storedBaseKey, activeLiveSig, nextSubSigs.liveSig, nextBgSig, hostId].join('|');
+    storedBaseKey = [dbStamp, walStamp, scriptStamp, workspace, catalogStamp, nextDbParts.join(';')].join('|');
+    storedFullKey = [storedBaseKey, activeLiveSig, nextLiveParts.join(';'), nextBgSig, hostId].join('|');
   }
 
   const parsed = structuredClone(baseParsed);
@@ -1174,24 +1398,38 @@ async function computeReport(conversationId, workspaceUri, targetId) {
   applyLiveAgentState(parsed, liveSummaries[activeId], Boolean(parsed.parent_conversation_id || parsed.subagent_info), 24);
   const result = {
     ...parsed,
+    subagents_summary: computeSubagentsSummary(parsed.subagents),
     host_conversation_id: hostId || activeId,
-    hookConfig: readHookConfig(),
     updatedAt: new Date().toISOString(),
   };
   cache.delete(activeId);
-  cache.set(activeId, { key: storedFullKey, baseKey: storedBaseKey, baseReport: baseParsed, report: result });
+  cache.set(activeId, {
+    key: storedFullKey,
+    baseKey: storedBaseKey,
+    baseReport: baseParsed,
+    report: result,
+    expandedIds: mergedExpandIds,
+  });
   if (cache.size > 8) {
     const oldest = cache.keys().next().value;
     if (oldest) cache.delete(oldest);
   }
-  return result;
+  const reportVersion = computeReportVersion(activeId, storedFullKey, showAll, expandIds);
+  if (clientVersion && clientVersion === reportVersion) {
+    return { unchanged: true, report_version: reportVersion };
+  }
+  return shapeReportView(result, reportVersion, showAll, expandIds);
 }
 
-async function report(conversationId, workspaceUri, targetId) {
-  const reqKey = `${conversationId || ''}|${targetId || ''}|${workspaceUri || ''}`;
+export async function report(conversationId, workspaceUri, targetId, options = {}) {
+  const format = options.format === 'text' ? 'text' : '';
+  const showAll = options.subagents === 'all';
+  const expandIds = parseExpandIds(options.expand);
+  const clientVersion = typeof options.v === 'string' ? options.v.trim() : '';
+  const reqKey = `${conversationId || ''}|${targetId || ''}|${workspaceUri || ''}|${format}|${showAll ? '1' : '0'}|${expandIds.join(',')}|${clientVersion}`;
   const existing = inflightReports.get(reqKey);
   if (existing) return existing;
-  const p = computeReport(conversationId, workspaceUri, targetId).finally(() => {
+  const p = computeReport(conversationId, workspaceUri, targetId, { format, subagents: options.subagents, expand: expandIds, v: clientVersion }).finally(() => {
     inflightReports.delete(reqKey);
   });
   inflightReports.set(reqKey, p);
@@ -1214,7 +1452,12 @@ if (isMain && !process.argv.includes('--hook')) {
 
   app.api('/api/report', async (data) => {
     try {
-      return await report(data.conversationId, data.workspace, data.targetId);
+      return await report(data.conversationId, data.workspace, data.targetId, {
+        v: data.v,
+        subagents: data.subagents,
+        expand: data.expand,
+        format: data.format,
+      });
     } catch (err) {
       return { error: 'failed', message: err.message };
     }

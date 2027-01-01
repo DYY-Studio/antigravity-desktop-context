@@ -1248,6 +1248,550 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(out["p2"]["subagents"][0]["background_tasks_running"], 0)
 
 
+    def test_report_cache_subagent_dynamic_cap_no_thrashing(self):
+        self.db.close()
+        self.assertGreaterEqual(context_report.ReportCache.MAX_SUBAGENTS, 2048)
+        main_path = self.home / "many_subs.db"
+        main_db = ConversationDB(main_path)
+        main_db.step(USER_INPUT, payload_field=P_USER, payload=user_input("fan out"))
+        main_db.close()
+
+        sub_ids = [f"00000000-0000-4000-8000-{i:012d}" for i in range(6)]
+        for i, sid in enumerate(sub_ids):
+            sdb = ConversationDB(self.home / f"{sid}.db")
+            sdb.trajectory_meta(parent_id="many_subs", root_id="many_subs", role=f"W{i}", type_name="research", created_at=100 + i)
+            sdb.step(USER_INPUT, metadata=f(1, f(1, 100 + i)), payload_field=P_USER, payload=user_input("go"))
+            sdb.close()
+
+        cache = context_report.ReportCache()
+        cache.MAX_SUBAGENTS = 2  # smaller than len(sub_ids) to exercise dynamic floor
+        calls = 0
+        orig_load = context_report._load_conn_bundle
+        orig_sub_load = cache.load_subagent_conversation
+
+        def counting_load(conn):
+            nonlocal calls
+            calls += 1
+            return orig_load(conn)
+
+        def counting_sub_load(db_path):
+            nonlocal calls
+            calls += 1
+            return orig_sub_load(db_path)
+
+        context_report._load_conn_bundle = counting_load
+        cache.load_subagent_conversation = counting_sub_load
+        try:
+            p1, *_ = context_report.build_report(main_path, cache=cache)
+            self.assertEqual(len(p1["subagents"]), 6)
+            self.assertEqual(len(cache.subagent_summaries), 6)
+            self.assertEqual(calls, 6)
+            p2, *_ = context_report.build_report(main_path, cache=cache)
+            self.assertEqual(p2, p1)
+            self.assertEqual(calls, 6)  # 0 reloads on second pass
+        finally:
+            context_report._load_conn_bundle = orig_load
+            cache.load_subagent_conversation = orig_sub_load
+
+    def test_step_uses_slots_and_drops_msg_and_raw_bytes(self):
+        big_out = "x" * 20_000
+        args = json.dumps({"CommandLine": "cat huge.txt", "toolSummary": "Read huge file"})
+        md = m(f(1, ts_pb(1000.0)), f(4, m(f(2, "run_command"), f(3, args))))
+        pb = m(f(1, GENERIC), f(4, 3), f(5, md), f(P_GENERIC, f(2, f(1, big_out))))
+        step = context_report.Step(0, pb, GENERIC, 3, md)
+        self.assertFalse(hasattr(step, "__dict__"))
+        for attr in step.__slots__:
+            val = getattr(step, attr)
+            self.assertNotIsInstance(val, context_report.Msg, f"slot {attr} retained Msg")
+            self.assertNotIsInstance(val, (bytes, bytearray), f"slot {attr} retained raw bytes")
+            if isinstance(val, tuple):
+                for item in val:
+                    self.assertNotIsInstance(item, context_report.Msg)
+                    self.assertNotIsInstance(item, (bytes, bytearray))
+        # post_turn_tokens still reflects the dropped 20k output payload.
+        self.assertEqual(step.post_turn_tokens, step.tokens + 5_000)
+
+    def test_prefix_incremental_aggregation_parity(self):
+        self.db.close()
+        db_path = self.home / "prefix_parity.db"
+        db = ConversationDB(db_path)
+        home_uri = "file:///" + str(self.home).replace("\\", "/").lstrip("/")
+        sub_id = "33333333-3333-4333-8333-333333333333"
+        sub = ConversationDB(self.home / f"{sub_id}.db")
+        sub.trajectory_meta(parent_id="prefix_parity", root_id="prefix_parity", role="Helper", type_name="research", created_at=100)
+        sub.step(USER_INPUT, metadata=f(1, ts_pb(100.0)), payload_field=P_USER, payload=user_input("hi"))
+        sub.close()
+
+        def bump_mtime():
+            st = db_path.stat()
+            os.utime(db_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+        def add_turn(t: float, idx_in: int):
+            db.step(
+                PLANNER_RESPONSE,
+                metadata=m(f(1, ts_pb(t)), f(6, ts_pb(t + 0.5)), f(7, ts_pb(t + 1.5)), f(8, ts_pb(t + 1.5)),
+                           f(9, usage(100 + idx_in, 20, 500, thinking=5, response=15))),
+                payload_field=P_PLANNER,
+                payload=planner(f"turn {idx_in}"),
+            )
+            db.step(
+                GENERIC,
+                metadata=m(f(1, ts_pb(t + 1.6)), f(8, ts_pb(t + 2.0)),
+                           f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": f"/repo/f{idx_in}.py"}))))),
+            )
+
+        db.step(USER_INPUT, metadata=f(1, ts_pb(1000.0)), payload_field=P_USER, payload=user_input("start"))
+        db.step(
+            VIEW_FILE,
+            metadata=m(f(1, ts_pb(1000.5)), tool_call("v" * 40)),
+            payload_field=P_VIEW_FILE,
+            payload=m(f(1, home_uri + "/.gemini/skills/s1/SKILL.md"), f(17, 1)),
+        )
+        db.step(
+            CODE_ACTION,
+            metadata=m(f(1, ts_pb(1000.6)), tool_call("w" * 80)),
+            payload_field=P_CODE_ACTION,
+            payload=m(f(2, f(1, f(8, home_uri + "/brain/art.md"))), f(21, 1)),
+        )
+        db.step(
+            GENERIC,
+            metadata=m(f(1, ts_pb(1000.7)), f(4, m(f(2, "invoke_subagent"), f(3, json.dumps({"Role": "Helper", "TypeName": "research"}))))),
+            payload_field=P_GENERIC,
+            payload=f(2, f(1, f'{{"conversationId": "{sub_id}"}}')),
+        )
+        for i in range(12):
+            add_turn(1010.0 + i * 5.0, i)
+        # Leave an in-flight tool near the end and a pending retry error at the tail
+        db.step(ERROR_MESSAGE, metadata=m(f(1, ts_pb(1100.0)), f(8, ts_pb(1100.0))), payload_field=P_ERROR,
+                payload=error_msg("API error (attempt 1): timeout"))
+        db.step(GENERIC, metadata=m(f(1, ts_pb(1101.0)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "echo a"}))))),
+                status=2)  # pos 30: pending
+        db.generation([group(1, 500), group(7, 200, ("0: USER_INPUT", 200))], usage=usage(150, 20, 500))
+        db.close()
+
+        cache = context_report.ReportCache()
+        def check_parity(label: str):
+            p_inc, *_ = context_report.build_report(db_path, cache=cache)
+            p_full, *_ = context_report.build_report(db_path, cache=None)
+            self.assertEqual(p_inc, p_full, f"parity mismatch at {label}")
+            return p_inc
+
+        p1 = check_parity("cold")
+        entry = cache.conversations[str(db_path.resolve())]
+        self.assertGreater(entry["prefix"]["len"], 0)
+        old_prefix_len = entry["prefix"]["len"]
+
+        # Append 5 steps (< PREFIX_ADVANCE_BATCH) -> reuses frozen prefix
+        db.conn = sqlite3.connect(db_path)
+        db.n = p1["step_count"]
+        add_turn(1110.0, 20)
+        add_turn(1120.0, 21)
+        db.step(USER_INPUT, metadata=f(1, ts_pb(1125.0)), payload_field=P_USER, payload=user_input("more"))
+        db.close()
+        bump_mtime()
+        check_parity("append_5_reuse_prefix")
+        self.assertEqual(entry["prefix"]["len"], old_prefix_len)
+
+        # Complete earlier pending step (pos 29) -> invalidates prefix cleanly and advances
+        db.conn = sqlite3.connect(db_path)
+        db.n = p1["step_count"] + 5
+        pending_pos = p1["step_count"] - 1
+        md_done = m(f(1, ts_pb(1101.0)), f(8, ts_pb(1103.0)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "echo a"})))))
+        pb_done = m(f(1, GENERIC), f(4, 3), f(5, md_done))
+        db.conn.execute("UPDATE steps SET status = 3, metadata = ?, step_payload = ? WHERE idx = ?", (md_done, pb_done, pending_pos))
+        for i in range(10):
+            add_turn(1130.0 + i * 5.0, 30 + i)
+        db.close()
+        bump_mtime()
+        check_parity("resolve_pending_and_advance")
+        self.assertGreater(entry["prefix"]["len"], old_prefix_len)
+
+        # Add a newer checkpoint (has_newer=True compaction fallback) + later update gen checkpoint_index
+        db.conn = sqlite3.connect(db_path)
+        db.n = p1["step_count"] + 25
+        db.step(CHECKPOINT, metadata=f(1, ts_pb(1200.0)), payload_field=P_CHECKPOINT,
+                payload=m(f(1, 0), f(11, 0), f(12, 20), f(4, "Mid summary"), f(5, "s" * 200)))
+        db.step(USER_INPUT, metadata=f(1, ts_pb(1201.0)), payload_field=P_USER, payload=user_input("after ck"))
+        db.close()
+        bump_mtime()
+        p_ck = check_parity("newer_checkpoint")
+        self.assertTrue(p_ck["compacted"])
+
+        # Advance gen_metadata to include checkpoint 0 + add executor termination
+        db.conn = sqlite3.connect(db_path)
+        db.generation([group(1, 500), group(7, 300, ("0: USER_INPUT", 300))], usage=usage(200, 30, 600), checkpoint_index=0)
+        db.executor_meta(term_reason=4, last_step_idx=p_ck["step_count"] - 1)
+        db.close()
+        bump_mtime()
+        p_post = check_parity("gen_after_checkpoint_and_term")
+        self.assertFalse(p_post["compacted"])
+
+    def test_discover_subagents_dir_mtime_fast_path_and_pending_lineage(self):
+        self.db.close()
+        main_path = self.home / "main_dir.db"
+        child_id = "44444444-4444-4444-8444-444444444444"
+        grandchild_id = "55555555-5555-4555-8555-555555555555"
+        child_path = self.home / f"{child_id}.db"
+        grandchild_path = self.home / f"{grandchild_id}.db"
+
+        m_db = ConversationDB(main_path)
+        m_db.step(USER_INPUT, metadata=f(1, ts_pb(100.0)), payload_field=P_USER, payload=user_input("go"))
+        m_db.close()
+
+        # child_pending starts with NO trajectory_metadata_blob row
+        c_db = ConversationDB(child_path)
+        c_db.step(USER_INPUT, metadata=f(1, ts_pb(105.0)), payload_field=P_USER, payload=user_input("wait"))
+        c_db.close()
+
+        # grandchild has nesting_depth=2 pointing to child_id parent and main_dir root
+        g_db = ConversationDB(grandchild_path)
+        g_db.trajectory_meta(parent_id=child_id, root_id="main_dir", role="Grandchild", type_name="research", created_at=110, nesting_depth=2)
+        g_db.step(USER_INPUT, metadata=f(1, ts_pb(110.0)), payload_field=P_USER, payload=user_input("leaf"))
+        g_db.close()
+
+        cache = context_report.ReportCache()
+        p1, *_ = context_report.build_report(main_path, cache=cache)
+        self.assertEqual([s["conversation_id"] for s in p1["subagents"]], [grandchild_id])
+        self.assertEqual(p1["subagents"][0]["nesting_depth"], 2)
+        dir_key = str(self.home.resolve())
+        self.assertIn(child_id, cache.dir_meta[dir_key]["pending_lineage"])
+
+        # Populate child's trajectory_metadata_blob in-place without creating/removing journal files in dir
+        d_before = os.stat(self.home.resolve())
+        c_db.conn = sqlite3.connect(child_path)
+        c_db.conn.execute("PRAGMA journal_mode=MEMORY")
+        c_db.trajectory_meta(parent_id="main_dir", root_id="main_dir", role="Pending Child", type_name="self", created_at=105)
+        c_db.close()
+        st_c = child_path.stat()
+        os.utime(child_path, ns=(st_c.st_atime_ns, st_c.st_mtime_ns + 1_000_000))
+        d_after = os.stat(self.home.resolve())
+        self.assertEqual((d_before.st_mtime_ns, d_before.st_ctime_ns), (d_after.st_mtime_ns, d_after.st_ctime_ns))
+
+        # Wrap os.scandir to assert fast path skips full directory scan while discovering child via pending_lineage
+        scandir_calls = 0
+        orig_scandir = os.scandir
+
+        def counting_scandir(path="."):
+            nonlocal scandir_calls
+            scandir_calls += 1
+            return orig_scandir(path)
+
+        os.scandir = counting_scandir
+        try:
+            p2, *_ = context_report.build_report(main_path, cache=cache)
+            self.assertEqual(scandir_calls, 0)
+            self.assertEqual({s["conversation_id"] for s in p2["subagents"]}, {child_id, grandchild_id})
+            self.assertNotIn(child_id, cache.dir_meta[dir_key]["pending_lineage"])
+
+            # extra_subagent_ids probes a DB passed explicitly even without a directory scandir
+            extra_id = "66666666-6666-4666-8666-666666666666"
+            extra_path = self.home / f"{extra_id}.db"
+            e_db = ConversationDB(extra_path)
+            e_db.trajectory_meta(parent_id="main_dir", root_id="main_dir", role="Extra", type_name="research", created_at=120)
+            e_db.step(USER_INPUT, metadata=f(1, ts_pb(120.0)), payload_field=P_USER, payload=user_input("extra"))
+            e_db.close()
+            # Force dir_sig match to simulate caller supplying live child ID before next full scan
+            d_st = os.stat(self.home.resolve())
+            cache.dir_meta[dir_key]["dir_sig"] = (d_st.st_mtime_ns, d_st.st_ctime_ns)
+            p3, *_ = context_report.build_report(main_path, cache=cache, extra_subagent_ids=[extra_id])
+            self.assertEqual(scandir_calls, 0)
+            self.assertEqual({s["conversation_id"] for s in p3["subagents"]}, {child_id, grandchild_id, extra_id})
+
+            # Malicious/malformed extra_subagent_ids are ignored safely without reading outside conv_dir
+            secret_db = self.home.parent / "secret.db"
+            try:
+                s_db = ConversationDB(secret_db)
+                s_db.trajectory_meta(parent_id="main_dir", root_id="main_dir", role="Secret", type_name="self", created_at=130)
+                s_db.close()
+                for bad_extra in ("../secret", ["../secret", ["bad"], 123, None, ".", "..", "a/b", "a\\b"]):
+                    p_bad, *_ = context_report.build_report(main_path, cache=cache, extra_subagent_ids=bad_extra)
+                    self.assertEqual({s["conversation_id"] for s in p_bad["subagents"]}, {child_id, grandchild_id, extra_id})
+                self.assertEqual(scandir_calls, 0)
+            finally:
+                if secret_db.exists():
+                    secret_db.unlink()
+
+            # Child opened first -> parent opened second on fast_path still discovers child
+            fresh_cache = context_report.ReportCache()
+            p_child_first, *_ = context_report.build_report(child_path, cache=fresh_cache)
+            self.assertEqual([s["conversation_id"] for s in p_child_first["subagents"]], [grandchild_id])
+            self.assertIn(child_id, fresh_cache.dir_lineage[dir_key])
+            p_parent_second, *_ = context_report.build_report(main_path, cache=fresh_cache)
+            self.assertEqual(scandir_calls, 1)  # only the initial scan when child was opened
+            self.assertEqual({s["conversation_id"] for s in p_parent_second["subagents"]}, {child_id, grandchild_id, extra_id})
+        finally:
+            os.scandir = orig_scandir
+
+    def test_slim_payload_expand_and_main_mjs_view_shaping(self):
+        self.db.close()
+        conv_dir = self.home / "antigravity" / "conversations"
+        conv_dir.mkdir(parents=True)
+        main_id = "10000000-0000-4000-8000-000000000000"
+        main_path = conv_dir / f"{main_id}.db"
+        m_db = ConversationDB(main_path)
+        m_db.step(USER_INPUT, metadata=f(1, ts_pb(1000.0)), payload_field=P_USER, payload=user_input("fan out"))
+        m_db.generation([group(1, 200), group(7, 100, ("0: USER_INPUT", 100))], max_context=256_000)
+        m_db.close()
+
+        sub_ids = [f"20000000-0000-4000-8000-{i:012d}" for i in range(20)]
+        for i, sid in enumerate(sub_ids):
+            sdb = ConversationDB(conv_dir / f"{sid}.db")
+            sdb.trajectory_meta(parent_id=main_id, root_id=main_id, role=f"S{i}", type_name="research", created_at=100 + i)
+            sdb.step(
+                GENERIC,
+                metadata=m(f(1, ts_pb(100.0 + i)), f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": f"/repo/s{i}.py"}))))),
+            )
+            sdb.executor_meta(term_reason=4, last_step_idx=0)
+            sdb.close()
+
+        # 1. Python build_report: include_text=False omits text, strips omitted steps without mutating cache
+        cache = context_report.ReportCache()
+        p_slim, *_ = context_report.build_report(main_path, cache=cache, include_text=False, subagent_steps_limit=1)
+        self.assertNotIn("text", p_slim)
+        self.assertEqual(len(p_slim["subagents"]), 20)
+        self.assertTrue(p_slim["subagents"][0]["recent_steps"])
+        self.assertNotIn("recent_steps_omitted", p_slim["subagents"][0])
+        oldest_id = p_slim["subagents"][-1]["conversation_id"]
+        self.assertEqual(p_slim["subagents"][-1]["recent_steps"], [])
+        self.assertTrue(p_slim["subagents"][-1]["recent_steps_omitted"])
+        # Underlying ReportCache entry MUST keep full recent_steps
+        self.assertTrue(cache.subagent_summaries[oldest_id][1]["recent_steps"])
+
+        # expand_subagent_ids restores recent_steps on the requested historical subagent
+        p_exp, *_ = context_report.build_report(
+            main_path, cache=cache, include_text=False, subagent_steps_limit=1, expand_subagent_ids=[oldest_id],
+        )
+        self.assertTrue(p_exp["subagents"][-1]["recent_steps"])
+        self.assertNotIn("recent_steps_omitted", p_exp["subagents"][-1])
+
+        # 2. Node main.mjs report(): collapsed/all shaping, subagents_summary, report_version short-circuit,
+        #    config invalidation, expand on omitted subagent, and format='text' on-demand copy
+        main_mjs = SCRIPT.parent / "main.mjs"
+        js_code = (
+            f"import {{ report, stopReportWorker, writeHookConfig }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const mainId = {json.dumps(main_id)};\n"
+            f"const oldestId = {json.dumps(oldest_id)};\n"
+            "const collapsed = await report(mainId, '', '');\n"
+            "const unchanged = await report(mainId, '', '', { v: collapsed.report_version });\n"
+            "writeHookConfig({ agentAlert: 'off' });\n"
+            "const afterCfg = await report(mainId, '', '', { v: collapsed.report_version });\n"
+            "const all = await report(mainId, '', '', { subagents: 'all' });\n"
+            "const expanded = await report(mainId, '', '', { expand: oldestId });\n"
+            "const expandedHit = await report(mainId, '', '', { expand: oldestId, v: expanded.report_version });\n"
+            "const txt = await report(mainId, '', '', { format: 'text' });\n"
+            "stopReportWorker();\n"
+            "console.log(JSON.stringify({\n"
+            "  collapsedHasText: 'text' in collapsed,\n"
+            "  collapsedLen: collapsed.subagents.length,\n"
+            "  collapsedSummary: collapsed.subagents_summary,\n"
+            "  unchanged,\n"
+            "  afterCfgUnchanged: Boolean(afterCfg.unchanged),\n"
+            "  afterCfgAlert: afterCfg.hookConfig?.agentAlert,\n"
+            "  allLen: all.subagents.length,\n"
+            "  allOldestOmitted: Boolean(all.subagents.find((s) => s.conversation_id === oldestId)?.recent_steps_omitted),\n"
+            "  expOldest: expanded.subagents.find((s) => s.conversation_id === oldestId),\n"
+            "  expandedHit,\n"
+            "  txtStarts: (txt.text || '').startsWith('└ Context Usage'),\n"
+            "  txtHasSubagents: (txt.text || '').includes('Subagents (20)'),\n"
+            "}));\n"
+        )
+        node_env = dict(os.environ, ANTIGRAVITY_GEMINI_DIR=str(self.home))
+        out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_code], text=True, env=node_env))
+        self.assertFalse(out["collapsedHasText"])
+        self.assertEqual(out["collapsedLen"], 3)
+        self.assertEqual(out["collapsedSummary"]["total"], 20)
+        self.assertEqual(out["collapsedSummary"]["active"], 0)
+        self.assertTrue(out["unchanged"]["unchanged"])
+        self.assertTrue(out["unchanged"]["report_version"])
+        self.assertFalse(out["afterCfgUnchanged"])
+        self.assertEqual(out["afterCfgAlert"], "off")
+        self.assertEqual(out["allLen"], 20)
+        self.assertTrue(out["allOldestOmitted"])
+        self.assertTrue(out["expOldest"]["recent_steps"])
+        self.assertFalse(bool(out["expOldest"].get("recent_steps_omitted")))
+        self.assertTrue(out["expandedHit"]["unchanged"])
+        self.assertTrue(out["txtStarts"])
+        self.assertTrue(out["txtHasSubagents"])
+
+        # 3. Regression: subagentCacheSignatures detects DB changes on resumed/live-BG/post-transition subagents within 30s TTL
+        sub_db_path = conv_dir / f"{oldest_id}.db"
+        js_memo = (
+            f"import fs from 'node:fs';\n"
+            f"import {{ subagentCacheSignatures }} from {json.dumps(main_mjs.as_uri())};\n"
+            f"const mainId = {json.dumps(main_id)};\n"
+            f"const sid = {json.dumps(oldest_id)};\n"
+            f"const subDb = {json.dumps(str(sub_db_path))};\n"
+            "const cached = [{ conversation_id: sid, state: 'idle', background_tasks_running: 0, last_active_at: 100 }];\n"
+            "const idleLive = { [sid]: { status: 'CASCADE_RUN_STATUS_IDLE', stepCount: 1 } };\n"
+            "const runLive = { [sid]: { status: 'CASCADE_RUN_STATUS_RUNNING', stepCount: 2 } };\n"
+            "const s1 = subagentCacheSignatures(mainId, idleLive, cached, { ok: true, counts: new Map() });\n"
+            "const bump = (extra) => { const st = fs.statSync(subDb); fs.utimesSync(subDb, st.atime, st.mtimeMs / 1000 + extra); };\n"
+            "bump(1);\n"
+            "const s2Throttled = subagentCacheSignatures(mainId, idleLive, cached, { ok: true, counts: new Map() });\n"
+            "const s3LiveBg = subagentCacheSignatures(mainId, idleLive, cached, { ok: true, counts: new Map([[sid, 1]]) });\n"
+            "bump(2);\n"
+            "const s4Running = subagentCacheSignatures(mainId, runLive, cached, { ok: true, counts: new Map() });\n"
+            "bump(3);\n"
+            "const s5JustIdled = subagentCacheSignatures(mainId, idleLive, cached, { ok: true, counts: new Map() });\n"
+            "bump(4);\n"
+            "const s6PostTransition = subagentCacheSignatures(mainId, idleLive, cached, { ok: true, counts: new Map() });\n"
+            "console.log(JSON.stringify({\n"
+            "  throttledEq: s1.dbSig === s2Throttled.dbSig,\n"
+            "  bgDetected: s3LiveBg.dbSig !== s1.dbSig,\n"
+            "  runDetected: s4Running.dbSig !== s3LiveBg.dbSig,\n"
+            "  idledDetected: s5JustIdled.dbSig !== s4Running.dbSig,\n"
+            "  postTransDetected: s6PostTransition.dbSig !== s5JustIdled.dbSig,\n"
+            "}));\n"
+        )
+        memo_out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_memo], text=True, env=node_env))
+        self.assertEqual(
+            memo_out,
+            {"throttledEq": True, "bgDetected": True, "runDetected": True, "idledDetected": True, "postTransDetected": True},
+        )
+
+    def test_inspect_conversation_budget_indexed_queries(self):
+        self.db.close()
+        main_mjs = SCRIPT.parent / "main.mjs"
+
+        # 1. 0-checkpoint conversation (backward scan finds latest planner usage + tail delta)
+        no_ck = self.home / "no_ck.db"
+        d1 = ConversationDB(no_ck)
+        d1.step(USER_INPUT, payload_field=P_USER, payload=user_input("hello"))
+        d1.step(PLANNER_RESPONSE, metadata=f(9, usage(10_000, 1_000, 90_000)), payload_field=P_PLANNER, payload=planner("old"))
+        d1.step(PLANNER_RESPONSE, metadata=f(9, usage(20_000, 2_000, 150_000)), payload_field=P_PLANNER, payload=planner("new"))
+        d1.step(GENERIC, metadata=tool_call("a" * 400))  # 100 tokens
+        d1.generation([group(1, 5_000), group(7, 100_000)], max_context=256_000, model="gemini-4-argon-high")
+        d1.close()
+
+        # 2. Multi-checkpoint with non-contiguous idx gaps + cleared old checkpoint + post-ck awaiting generation
+        gap_ck = self.home / "gap_ck.db"
+        d2 = ConversationDB(gap_ck)
+        d2.step(USER_INPUT, payload_field=P_USER, payload=user_input("q0"))  # idx 0
+        # Cleared historical checkpoint (status=5) must not count
+        d2.step(CHECKPOINT, payload_field=P_CHECKPOINT, payload=m(f(1, 0), f(11, 0), f(12, 0), f(4, "old")), status=5)  # idx 1
+        d2.n = 5  # gap: idx 2,3,4 missing
+        d2.step(CHECKPOINT, metadata=f(9, usage(50_000, 0, 150_000)), payload_field=P_CHECKPOINT,
+                payload=m(f(1, 1), f(11, 0), f(12, 4), f(4, "ck1"), f(5, "x" * 400)), status=3)  # idx 5 (pos 2)
+        d2.n = 10  # gap: idx 6..9 missing
+        d2.step(CHECKPOINT, metadata=f(9, usage(60_000, 0, 200_000)), payload_field=P_CHECKPOINT,
+                payload=m(f(1, 2), f(11, 5), f(12, 9), f(4, "ck2"), f(5, "y" * 397)), status=3)  # idx 10 (pos 3)
+        d2.step(USER_INPUT, payload_field=P_USER, payload=user_input("u" * 80))  # idx 11 -> 20 tok
+        d2.generation([group(1, 10_000), group(7, 50_000)], max_context=256_000, model="gemini-4-argon-high")
+        d2.close()
+
+        # 3. reqBudget >= limitTokens early return
+        no_budget = self.home / "no_budget.db"
+        d3 = ConversationDB(no_budget)
+        d3.step(USER_INPUT, payload_field=P_USER, payload=user_input("hi"))
+        d3.generation([group(1, 1_000)], max_context=1_048_576, model="gemini-4-argon-high")
+        d3.close()
+
+        js_code = (
+            f"import {{ inspectConversationBudget }} from {json.dumps(main_mjs.as_uri())};\n"
+            "console.log(JSON.stringify({\n"
+            f"  noCk: inspectConversationBudget('', {json.dumps(str(no_ck))}),\n"
+            f"  gapCk: inspectConversationBudget('', {json.dumps(str(gap_ck))}),\n"
+            f"  noBudget: inspectConversationBudget('', {json.dumps(str(no_budget))}),\n"
+            "}));\n"
+        )
+        out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_code], text=True))
+        self.assertEqual(out["noCk"]["checkpointCount"], 0)
+        self.assertIsNone(out["noCk"]["lastCheckpoint"])
+        self.assertEqual(out["noCk"]["budgetUsedTokens"], 172_100)
+
+        self.assertEqual(out["gapCk"]["checkpointCount"], 2)
+        self.assertEqual(
+            out["gapCk"]["lastCheckpoint"],
+            {"pos": 3, "stepIndex": 10, "index": 2, "start": 5, "end": 9, "preTokens": 260_000, "summaryTokens": 100},
+        )
+        self.assertEqual(out["gapCk"]["budgetUsedTokens"], 10_120)
+
+        self.assertEqual(out["noBudget"]["requestBudget"], 0)
+        self.assertEqual(out["noBudget"]["budgetUsedTokens"], 0)
+
+    def test_active_subagent_incremental_loading_and_eviction(self):
+        self.db.close()
+        main_path = self.home / "parent_act.db"
+        active_id = "77777777-7777-4777-8777-777777777777"
+        old_id = "88888888-8888-4888-8888-888888888888"
+        forced_id = "99999999-9999-4999-8999-999999999999"
+        active_path = self.home / f"{active_id}.db"
+        old_path = self.home / f"{old_id}.db"
+        forced_path = self.home / f"{forced_id}.db"
+
+        m_db = ConversationDB(main_path)
+        m_db.step(USER_INPUT, metadata=f(1, ts_pb(1000.0)), payload_field=P_USER, payload=user_input("go"))
+        m_db.close()
+
+        # Active subagent with > 10 steps (recent mtime, status generating on tail)
+        a_db = ConversationDB(active_path)
+        a_db.trajectory_meta(parent_id="parent_act", root_id="parent_act", role="Active", type_name="self", created_at=1000)
+        for i in range(10):
+            a_db.step(
+                PLANNER_RESPONSE,
+                metadata=m(f(1, ts_pb(1000.0 + i * 2)), f(7, ts_pb(1001.0 + i * 2)), f(9, usage(100, 10, 50))),
+                payload_field=P_PLANNER,
+                payload=planner(f"step {i}"),
+            )
+        a_db.step(PLANNER_RESPONSE, metadata=f(1, ts_pb(1030.0)), payload_field=P_PLANNER, payload=b"", status=8)
+        a_db.close()
+
+        # Old finished subagent (mtime 10 minutes ago -> must NOT linger in active_subagent_convs)
+        o_db = ConversationDB(old_path)
+        o_db.trajectory_meta(parent_id="parent_act", root_id="parent_act", role="Old", type_name="research", created_at=100)
+        o_db.step(USER_INPUT, metadata=f(1, ts_pb(100.0)), payload_field=P_USER, payload=user_input("done"))
+        o_db.executor_meta(term_reason=4, last_step_idx=0)
+        o_db.close()
+        old_ts = os.stat(old_path).st_mtime - 600
+        os.utime(old_path, (old_ts, old_ts))
+
+        # Old finished subagent forced via active_subagent_ids -> MUST be tracked incrementally
+        f_db = ConversationDB(forced_path)
+        f_db.trajectory_meta(parent_id="parent_act", root_id="parent_act", role="Forced", type_name="research", created_at=100)
+        f_db.step(USER_INPUT, metadata=f(1, ts_pb(100.0)), payload_field=P_USER, payload=user_input("done"))
+        f_db.executor_meta(term_reason=4, last_step_idx=0)
+        f_db.close()
+        os.utime(forced_path, (old_ts, old_ts))
+
+        cache = context_report.ReportCache()
+        p1, *_ = context_report.build_report(main_path, cache=cache, active_subagent_ids=[forced_id])
+        p1_full, *_ = context_report.build_report(main_path, cache=None)
+        self.assertEqual(p1, p1_full)
+        self.assertIn(str(active_path.resolve()), cache.active_subagent_convs)
+        self.assertIn(str(forced_path.resolve()), cache.active_subagent_convs)
+        self.assertNotIn(str(old_path.resolve()), cache.active_subagent_convs)
+        old_prefix_len = cache.active_subagent_convs[str(active_path.resolve())]["prefix"]["len"]
+        self.assertGreater(old_prefix_len, 0)
+
+        # Append a step to active subagent -> incremental reload matches uncached full scan exactly
+        a_db.conn = sqlite3.connect(active_path)
+        a_db.n = 11
+        md_done = m(f(1, ts_pb(1030.0)), f(7, ts_pb(1032.0)), f(9, usage(200, 20, 60)))
+        pb_done = m(f(1, PLANNER_RESPONSE), f(4, 3), f(5, md_done), f(P_PLANNER, planner("finished")))
+        a_db.conn.execute("UPDATE steps SET status = 3, metadata = ?, step_payload = ? WHERE idx = 10", (md_done, pb_done))
+        a_db.step(GENERIC, metadata=m(f(1, ts_pb(1033.0)), f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": "/repo/x.py"}))))))
+        a_db.close()
+        st_a = active_path.stat()
+        os.utime(active_path, ns=(st_a.st_atime_ns, st_a.st_mtime_ns + 1_000_000))
+
+        p2, *_ = context_report.build_report(main_path, cache=cache, active_subagent_ids=[forced_id])
+        p2_full, *_ = context_report.build_report(main_path, cache=None)
+        self.assertEqual(p2, p2_full)
+        self.assertIn(str(active_path.resolve()), cache.active_subagent_convs)
+        self.assertEqual(cache.active_subagent_convs[str(active_path.resolve())]["prefix"]["len"], old_prefix_len)
+
+        # Backdate active subagent mtime > 60s and mark idle -> evicted cleanly when reloaded without active_subagent_ids
+        a_db.conn = sqlite3.connect(active_path)
+        a_db.executor_meta(term_reason=4, last_step_idx=11)
+        a_db.close()
+        stale_ts = st_a.st_mtime - 120
+        os.utime(active_path, (stale_ts, stale_ts))
+        p3, *_ = context_report.build_report(main_path, cache=cache)
+        p3_full, *_ = context_report.build_report(main_path, cache=None)
+        self.assertEqual(p3, p3_full)
+        self.assertNotIn(str(active_path.resolve()), cache.active_subagent_convs)
+
+
 class FormatTest(unittest.TestCase):
     def test_model_label(self):
         cases = {

@@ -1362,7 +1362,8 @@ async function computeReport(conversationId, workspaceUri, targetId, options = {
       subagent_steps_limit: SUBAGENT_STEPS_LIMIT,
       expand_subagent_ids: workerExpandIds,
       known_subagent_ids: knownSubagentIds,
-    });
+      active_subagent_ids: livePriorityIds,
+    }, cached ? 20_000 : 45_000);
     const nextIds = collectChildConversationIds(activeId, liveSummaries, baseParsed.subagents);
     const nextDbParts = [];
     const nextLiveParts = [];

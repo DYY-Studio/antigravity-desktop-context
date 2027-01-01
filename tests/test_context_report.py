@@ -1267,13 +1267,20 @@ class ReportTest(unittest.TestCase):
         cache.MAX_SUBAGENTS = 2  # smaller than len(sub_ids) to exercise dynamic floor
         calls = 0
         orig_load = context_report._load_conn_bundle
+        orig_sub_load = cache.load_subagent_conversation
 
         def counting_load(conn):
             nonlocal calls
             calls += 1
             return orig_load(conn)
 
+        def counting_sub_load(db_path):
+            nonlocal calls
+            calls += 1
+            return orig_sub_load(db_path)
+
         context_report._load_conn_bundle = counting_load
+        cache.load_subagent_conversation = counting_sub_load
         try:
             p1, *_ = context_report.build_report(main_path, cache=cache)
             self.assertEqual(len(p1["subagents"]), 6)
@@ -1284,6 +1291,7 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(calls, 6)  # 0 reloads on second pass
         finally:
             context_report._load_conn_bundle = orig_load
+            cache.load_subagent_conversation = orig_sub_load
 
     def test_step_uses_slots_and_drops_msg_and_raw_bytes(self):
         big_out = "x" * 20_000
@@ -1700,6 +1708,88 @@ class ReportTest(unittest.TestCase):
 
         self.assertEqual(out["noBudget"]["requestBudget"], 0)
         self.assertEqual(out["noBudget"]["budgetUsedTokens"], 0)
+
+    def test_active_subagent_incremental_loading_and_eviction(self):
+        self.db.close()
+        main_path = self.home / "parent_act.db"
+        active_id = "77777777-7777-4777-8777-777777777777"
+        old_id = "88888888-8888-4888-8888-888888888888"
+        forced_id = "99999999-9999-4999-8999-999999999999"
+        active_path = self.home / f"{active_id}.db"
+        old_path = self.home / f"{old_id}.db"
+        forced_path = self.home / f"{forced_id}.db"
+
+        m_db = ConversationDB(main_path)
+        m_db.step(USER_INPUT, metadata=f(1, ts_pb(1000.0)), payload_field=P_USER, payload=user_input("go"))
+        m_db.close()
+
+        # Active subagent with > 10 steps (recent mtime, status generating on tail)
+        a_db = ConversationDB(active_path)
+        a_db.trajectory_meta(parent_id="parent_act", root_id="parent_act", role="Active", type_name="self", created_at=1000)
+        for i in range(10):
+            a_db.step(
+                PLANNER_RESPONSE,
+                metadata=m(f(1, ts_pb(1000.0 + i * 2)), f(7, ts_pb(1001.0 + i * 2)), f(9, usage(100, 10, 50))),
+                payload_field=P_PLANNER,
+                payload=planner(f"step {i}"),
+            )
+        a_db.step(PLANNER_RESPONSE, metadata=f(1, ts_pb(1030.0)), payload_field=P_PLANNER, payload=b"", status=8)
+        a_db.close()
+
+        # Old finished subagent (mtime 10 minutes ago -> must NOT linger in active_subagent_convs)
+        o_db = ConversationDB(old_path)
+        o_db.trajectory_meta(parent_id="parent_act", root_id="parent_act", role="Old", type_name="research", created_at=100)
+        o_db.step(USER_INPUT, metadata=f(1, ts_pb(100.0)), payload_field=P_USER, payload=user_input("done"))
+        o_db.executor_meta(term_reason=4, last_step_idx=0)
+        o_db.close()
+        old_ts = os.stat(old_path).st_mtime - 600
+        os.utime(old_path, (old_ts, old_ts))
+
+        # Old finished subagent forced via active_subagent_ids -> MUST be tracked incrementally
+        f_db = ConversationDB(forced_path)
+        f_db.trajectory_meta(parent_id="parent_act", root_id="parent_act", role="Forced", type_name="research", created_at=100)
+        f_db.step(USER_INPUT, metadata=f(1, ts_pb(100.0)), payload_field=P_USER, payload=user_input("done"))
+        f_db.executor_meta(term_reason=4, last_step_idx=0)
+        f_db.close()
+        os.utime(forced_path, (old_ts, old_ts))
+
+        cache = context_report.ReportCache()
+        p1, *_ = context_report.build_report(main_path, cache=cache, active_subagent_ids=[forced_id])
+        p1_full, *_ = context_report.build_report(main_path, cache=None)
+        self.assertEqual(p1, p1_full)
+        self.assertIn(str(active_path.resolve()), cache.active_subagent_convs)
+        self.assertIn(str(forced_path.resolve()), cache.active_subagent_convs)
+        self.assertNotIn(str(old_path.resolve()), cache.active_subagent_convs)
+        old_prefix_len = cache.active_subagent_convs[str(active_path.resolve())]["prefix"]["len"]
+        self.assertGreater(old_prefix_len, 0)
+
+        # Append a step to active subagent -> incremental reload matches uncached full scan exactly
+        a_db.conn = sqlite3.connect(active_path)
+        a_db.n = 11
+        md_done = m(f(1, ts_pb(1030.0)), f(7, ts_pb(1032.0)), f(9, usage(200, 20, 60)))
+        pb_done = m(f(1, PLANNER_RESPONSE), f(4, 3), f(5, md_done), f(P_PLANNER, planner("finished")))
+        a_db.conn.execute("UPDATE steps SET status = 3, metadata = ?, step_payload = ? WHERE idx = 10", (md_done, pb_done))
+        a_db.step(GENERIC, metadata=m(f(1, ts_pb(1033.0)), f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": "/repo/x.py"}))))))
+        a_db.close()
+        st_a = active_path.stat()
+        os.utime(active_path, ns=(st_a.st_atime_ns, st_a.st_mtime_ns + 1_000_000))
+
+        p2, *_ = context_report.build_report(main_path, cache=cache, active_subagent_ids=[forced_id])
+        p2_full, *_ = context_report.build_report(main_path, cache=None)
+        self.assertEqual(p2, p2_full)
+        self.assertIn(str(active_path.resolve()), cache.active_subagent_convs)
+        self.assertEqual(cache.active_subagent_convs[str(active_path.resolve())]["prefix"]["len"], old_prefix_len)
+
+        # Backdate active subagent mtime > 60s and mark idle -> evicted cleanly when reloaded without active_subagent_ids
+        a_db.conn = sqlite3.connect(active_path)
+        a_db.executor_meta(term_reason=4, last_step_idx=11)
+        a_db.close()
+        stale_ts = st_a.st_mtime - 120
+        os.utime(active_path, (stale_ts, stale_ts))
+        p3, *_ = context_report.build_report(main_path, cache=cache)
+        p3_full, *_ = context_report.build_report(main_path, cache=None)
+        self.assertEqual(p3, p3_full)
+        self.assertNotIn(str(active_path.resolve()), cache.active_subagent_convs)
 
 
 class FormatTest(unittest.TestCase):

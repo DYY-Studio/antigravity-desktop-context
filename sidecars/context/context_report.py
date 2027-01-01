@@ -1460,9 +1460,12 @@ class ReportCache:
 
     MAX_CONVERSATIONS = 4
     MAX_SUBAGENTS = 2048
+    MAX_ACTIVE_SUBAGENT_CONVS = 16
+    ACTIVE_SUBAGENT_RECENT_SECONDS = 300.0
 
     def __init__(self):
         self.conversations: dict[str, dict] = {}
+        self.active_subagent_convs: dict[str, dict] = {}
         self.dir_lineage: dict[str, dict[str, tuple[tuple[int, int, int, int], str, str, dict | None, int]]] = {}
         self.dir_meta: dict[str, dict] = {}
         self.subagent_summaries: dict[str, tuple[tuple, dict]] = {}
@@ -1481,12 +1484,23 @@ class ReportCache:
         return data, stamp
 
     def load_conversation(self, db_path: Path) -> tuple[list[Step], Msg | None, Msg | None, int, int, dict]:
+        return self._load_conversation_into(db_path, self.conversations, self.MAX_CONVERSATIONS)
+
+    def load_subagent_conversation(self, db_path: Path) -> tuple[list[Step], Msg | None, Msg | None, int, int, dict]:
+        return self._load_conversation_into(db_path, self.active_subagent_convs, self.MAX_ACTIVE_SUBAGENT_CONVS)
+
+    def _load_conversation_into(
+        self,
+        db_path: Path,
+        store: dict[str, dict],
+        max_entries: int,
+    ) -> tuple[list[Step], Msg | None, Msg | None, int, int, dict]:
         key = str(db_path.resolve())
         stamp = _db_stamp(db_path)
-        entry = self.conversations.get(key)
+        entry = store.get(key)
         if entry is not None and entry["stamp"] == stamp:
             # Refresh LRU position
-            self.conversations[key] = self.conversations.pop(key)
+            store[key] = store.pop(key)
             return (
                 entry["steps"],
                 entry["gen"],
@@ -1625,10 +1639,10 @@ class ReportCache:
                 pass
             conn.close()
 
-        self.conversations.pop(key, None)
-        self.conversations[key] = entry
-        while len(self.conversations) > self.MAX_CONVERSATIONS:
-            self.conversations.pop(next(iter(self.conversations)))
+        store.pop(key, None)
+        store[key] = entry
+        while len(store) > max_entries:
+            store.pop(next(iter(store)))
         return entry["steps"], entry["gen"], entry["tmb"], entry["term_reason"], entry["term_step_idx"], entry
 
 
@@ -2823,6 +2837,7 @@ def collect_subagent_summary(
     cache: ReportCache | None = None,
     catalog_stamp: tuple[int, int] = (0, 0),
     max_subagents: int | None = None,
+    active_subagent_ids: list[str] | set[str] | None = None,
 ) -> dict:
     sub_id = meta["conversation_id"]
     db_path = conv_dir / f"{sub_id}.db"
@@ -2864,9 +2879,19 @@ def collect_subagent_summary(
         }
 
     sub_cache_key = None
+    use_incremental = False
+    resolved_key = ""
+    latest_mtime_sec = 0.0
+    now = 0.0
+    active_set = (
+        {sid for sid in active_subagent_ids if isinstance(sid, str) and sid}
+        if isinstance(active_subagent_ids, (list, tuple, set))
+        else set()
+    )
     if cache is not None:
+        sub_stamp = _db_stamp(db_path)
         sub_cache_key = (
-            _db_stamp(db_path),
+            sub_stamp,
             catalog_stamp,
             meta["parent_conversation_id"],
             meta["nesting_depth"],
@@ -2878,12 +2903,26 @@ def collect_subagent_summary(
         if cached is not None and cached[0] == sub_cache_key:
             cache.subagent_summaries[sub_id] = cache.subagent_summaries.pop(sub_id)
             return cached[1]
+        resolved_key = str(db_path.resolve())
+        latest_mtime_sec = max(sub_stamp[0], sub_stamp[2]) / 1_000_000_000.0
+        now = time.time()
+        use_incremental = (
+            resolved_key in cache.active_subagent_convs
+            or sub_id in active_set
+            or (latest_mtime_sec > 0.0 and (now - latest_mtime_sec) < cache.ACTIVE_SUBAGENT_RECENT_SECONDS)
+        )
 
-    conn = _connect_ro(db_path)
-    try:
-        steps, gen, tmb, term_reason_code, term_step_idx, own_bg_tasks = _load_conn_bundle(conn)
-    finally:
-        conn.close()
+    prefix = None
+    if cache is not None and use_incremental:
+        steps, gen, tmb, term_reason_code, term_step_idx, conv_entry = cache.load_subagent_conversation(db_path)
+        own_bg_tasks = int(conv_entry.get("background_tasks_running") or 0)
+        prefix = _ensure_prefix(conv_entry, sub_id, True, max_recent=SUBAGENT_RECENT_STEPS_MAX)
+    else:
+        conn = _connect_ro(db_path)
+        try:
+            steps, gen, tmb, term_reason_code, term_step_idx, own_bg_tasks = _load_conn_bundle(conn)
+        finally:
+            conn.close()
     lineage = parse_trajectory_lineage(tmb, sub_id)
     sinfo = lineage["subagent_info"] or {}
     role = meta["role"] or sinfo.get("role") or ""
@@ -2894,9 +2933,9 @@ def collect_subagent_summary(
     cat_entry = catalog.get(m_id) or {}
     limit = int(cat_entry.get("maxTokens") or 0) or context_limit(gen, m_id)
     model = cat_entry.get("displayName") or model_name(gen, m_id)
-    st = collect_stats(steps, gen, limit)
-    cache_stats = collect_cache_stats(steps, gen)
-    output_stats = collect_output_stats(steps, gen)
+    st = collect_stats(steps, gen, limit, prefix=prefix)
+    cache_stats = collect_cache_stats(steps, gen, prefix=prefix)
+    output_stats = collect_output_stats(steps, gen, prefix=prefix)
     req_budget = request_budget(gen) or (256_000 if limit > 256_000 else limit)
     budget_used = effective_budget_tokens(steps, gen, st)
     budget_pct = round(pct(budget_used, req_budget), 1) if req_budget else 0.0
@@ -2908,7 +2947,17 @@ def collect_subagent_summary(
         term_step_idx,
         is_subagent=True,
         max_recent=SUBAGENT_RECENT_STEPS_MAX,
+        prefix=prefix,
     )
+    if (
+        cache is not None
+        and use_incremental
+        and activity["state"] not in ACTIVE_SUBAGENT_STATES
+        and own_bg_tasks == 0
+        and sub_id not in active_set
+        and (latest_mtime_sec <= 0.0 or (now - latest_mtime_sec) >= 60.0)
+    ):
+        cache.active_subagent_convs.pop(resolved_key, None)
 
     summary = {
         "conversation_id": sub_id,
@@ -3073,6 +3122,7 @@ def build_report(
     include_text: bool = True,
     subagent_steps_limit: int | None = None,
     expand_subagent_ids: list[str] | set[str] | None = None,
+    active_subagent_ids: list[str] | set[str] | None = None,
 ) -> tuple[dict, dict, str, list[tuple[str, int]], list[dict]]:
     conv_id = db_path.stem
     conv_entry = None
@@ -3128,6 +3178,11 @@ def build_report(
         extra_subagent_ids=extra_subagent_ids,
     )
     sub_cache_cap = max(cache.MAX_SUBAGENTS, len(subagent_metas) + 256) if cache is not None else None
+    active_ids_set = (
+        {sid for sid in active_subagent_ids if isinstance(sid, str) and sid}
+        if isinstance(active_subagent_ids, (list, tuple, set))
+        else None
+    )
     subagents = sort_subagents([
         collect_subagent_summary(
             m,
@@ -3136,6 +3191,7 @@ def build_report(
             cache=cache,
             catalog_stamp=catalog_stamp,
             max_subagents=sub_cache_cap,
+            active_subagent_ids=active_ids_set,
         )
         for m in subagent_metas
     ])
@@ -3249,6 +3305,12 @@ def run_worker():
                 if isinstance(expand_raw, (list, tuple, set))
                 else None
             )
+            active_raw = req.get("active_subagent_ids")
+            active_subagent_ids = (
+                [sid for sid in active_raw if isinstance(sid, str) and sid]
+                if isinstance(active_raw, (list, tuple, set))
+                else None
+            )
             payload, _, _, _, _ = build_report(
                 db_path=db_path,
                 workspace=req.get("workspace") or None,
@@ -3261,6 +3323,7 @@ def run_worker():
                 include_text=bool(req.get("include_text", True)),
                 subagent_steps_limit=subagent_steps_limit,
                 expand_subagent_ids=expand_subagent_ids,
+                active_subagent_ids=active_subagent_ids,
             )
             resp = {"id": req_id, "ok": True, "result": payload}
         except Exception as exc:

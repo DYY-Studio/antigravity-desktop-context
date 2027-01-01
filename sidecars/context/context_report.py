@@ -261,92 +261,413 @@ def is_skill_file(path: str) -> bool:
     return path.replace("\\", "/").endswith("/SKILL.md")
 
 
+_FLAG_HAS_UI = 1
+_FLAG_COMPACT_CMD = 2
+_FLAG_DETACHED_BG = 4
+_FLAG_CA_ARTIFACT = 8
+_FLAG_CA_KNOWLEDGE = 16
+_FLAG_SKILL_FILE = 32
+_BG_TASK_MARKER_BYTES = b"Tool is running as a background task"
+_FIRST_LINE_CAP = 256
+_ERROR_TITLE_CAP = 256
+
+
+def _extract_step_summary(
+    status_name: str,
+    step_type: int,
+    step_status: int,
+    tool: str,
+    args: dict,
+    vf_uri: str,
+    ca_uri: str,
+    ck: tuple[int, bool, int, int, str, int] | None,
+    pr: tuple[str, str] | None,
+    t_create: float,
+    t_view: float,
+) -> tuple[str, str, str, str, str] | None:
+    """Build compact (status, tool, label, detail, phase) tuple for a step."""
+    if tool in ("read_file", "view_file") or (step_type == 8 and not tool):
+        path = next(
+            (args[k] for k in ("Path", "AbsolutePath", "FilePath") if isinstance(args.get(k), str) and args[k]),
+            "",
+        )
+        if not path:
+            path = vf_uri
+        short = shorten_path(path) if path else "file"
+        base = Path(short.rstrip("/")).name or short
+        start, end = args.get("StartLine"), args.get("EndLine")
+        rng = f" (L{start}-{end})" if start and end else (f" (L{start}+)" if start else "")
+        return (status_name, tool or "view_file", f"Read {base}{rng}", short, "")
+
+    if tool == "run_command" or step_type == 21:
+        summary = str(args.get("toolSummary") or "").strip()
+        cmd = str(args.get("CommandLine") or "").strip()
+        first_cmd = cmd.splitlines()[0].strip() if cmd else ""
+        label = f"Run: {truncate_text(summary or first_cmd or 'command', 48)}"
+        return (status_name, "run_command", label, truncate_text(first_cmd, 80), "")
+
+    if tool in ("edit_file", "write_file", "replace_file_content", "multi_replace_file_content") or step_type == 5:
+        path = next(
+            (args[k] for k in ("Path", "TargetFile", "AbsolutePath") if isinstance(args.get(k), str) and args[k]),
+            "",
+        )
+        if not path:
+            path = ca_uri
+        short = shorten_path(path) if path else "file"
+        base = Path(short.rstrip("/")).name or short
+        verb = "Write" if tool == "write_file" else "Edit"
+        return (status_name, tool or "code_action", f"{verb} {base}", short, "")
+
+    if tool in ("grep_search", "find_by_name") or step_type in (7, 25):
+        q = str(args.get("Query") or args.get("Pattern") or "").strip()
+        label = f"Search: {truncate_text(q, 42)}" if q else "Search files"
+        detail = shorten_path(str(args.get("SearchPath") or args.get("SearchDirectory") or ""))
+        return (status_name, tool or "search", label, detail, "")
+
+    if tool == "send_message":
+        msg = str(args.get("Message") or "").strip()
+        first_line = next((ln.lstrip("# ").strip() for ln in msg.splitlines() if ln.strip()), "")
+        # Label differs for subagent vs main agent; filled in by summarize_step().
+        return (status_name, "send_message", "", truncate_text(first_line, 80), "")
+
+    if tool == "invoke_subagent" or step_type == 127:
+        role = str(args.get("Role") or args.get("TypeName") or "subagent").strip().strip('"')
+        tname = str(args.get("TypeName") or "").strip().strip('"')
+        return (status_name, "invoke_subagent", f"Spawned: {truncate_text(role, 44)}", tname, "")
+
+    if tool == "call_mcp_tool" or step_type == 38:
+        srv = str(args.get("ServerName") or "").strip()
+        tn = str(args.get("ToolName") or "").strip()
+        target = f"{srv}/{tn}".strip("/") or "mcp"
+        return (status_name, "call_mcp_tool", f"MCP: {target}", "", "")
+
+    if tool == "ask_question" or step_type == 138:
+        qs = args.get("questions")
+        q0 = str(qs[0].get("question") or "").strip() if isinstance(qs, list) and qs and isinstance(qs[0], dict) else ""
+        return (
+            status_name,
+            "ask_question",
+            f"Ask: {truncate_text(q0, 44)}" if q0 else "Ask user question",
+            truncate_text(q0, 80),
+            "",
+        )
+
+    if tool == "search_web" or step_type == 33:
+        q = str(args.get("query") or "").strip()
+        return (
+            status_name,
+            "search_web",
+            f"Web search: {truncate_text(q, 40)}" if q else "Web search",
+            truncate_text(q, 80),
+            "",
+        )
+
+    if tool:
+        return (status_name, tool, f"Tool: {tool}", "", "")
+
+    if step_type == 23 or ck is not None:
+        ck_idx, has_idx, _, _, ck_intent, _ = ck if ck is not None else (0, False, 0, 0, "", 0)
+        num = (ck_idx + 1) if has_idx else 1
+        intent = ck_intent.strip()
+        if step_status in INFLIGHT_STEP_STATUSES:
+            suffix = f" (Checkpoint #{num})" if has_idx else ""
+            return ("compacting", "checkpoint", f"Compacting context…{suffix}", truncate_text(intent, 72), "compacting")
+        return (status_name, "checkpoint", f"Compacted context (Checkpoint #{num})", truncate_text(intent, 72), "done")
+
+    if step_type == 15 or pr is not None:
+        resp_line, think_line = pr if pr is not None else ("", "")
+        has_first_token = (t_create > 0.0 and t_view >= t_create) or bool(resp_line or think_line)
+        if step_status in INFLIGHT_STEP_STATUSES:
+            if not has_first_token:
+                return ("waiting_ttft", "response", "Waiting for first token…", "", "waiting_ttft")
+            if think_line and not resp_line:
+                return ("generating", "response", f"Thinking: {truncate_text(think_line, 44)}", truncate_text(think_line, 80), "thinking")
+            return ("generating", "response", "Generating response…", truncate_text(resp_line, 72), "generating")
+        first_line = resp_line or think_line
+        if first_line:
+            prefix = "Thinking" if (think_line and not resp_line) else "Response"
+            return (status_name, "response", f"{prefix}: {truncate_text(first_line, 44)}", truncate_text(first_line, 80), "done")
+    return None
+
+
 class Step:
+    """Compact parsed step retaining only scalars and short metadata (no Msg trees or raw bytes)."""
+
+    __slots__ = (
+        "pos",
+        "type",
+        "status",
+        "tokens",
+        "post_turn_tokens",
+        "flags",
+        "t_create",
+        "t_view",
+        "t_end7",
+        "t_end8",
+        "t_start_sec",
+        "t_end_sec",
+        "usage",
+        "retry_meta",
+        "ck",
+        "pr",
+        "error",
+        "summary",
+        "file_refs",
+        "subagent_meta",
+    )
+
     def __init__(self, pos: int, payload: bytes, step_type: int, status: int, metadata: bytes | None):
         self.pos = pos
-        self.pb = Msg(payload)
-        self.type = self.pb.int(1) if self.pb.has(1) else step_type
-        self.status = self.pb.int(4) if self.pb.has(4) else status
-        self.md = self.pb.msg(5) or Msg(metadata)
-        self.generic_pb = self.pb.msg(STEP_GENERIC) if self.type == GENERIC_TYPE else None
-        self.view_file_override: Msg | None = None
-        if self.type == GENERIC_TYPE:
-            self.rehydrate()
+        pb = Msg(payload)
+        cur_type = pb.int(1) if pb.has(1) else step_type
+        cur_status = pb.int(4) if pb.has(4) else status
+        md = pb.msg(5) or Msg(metadata)
+        generic_pb = pb.msg(STEP_GENERIC) if cur_type == GENERIC_TYPE else None
+        rehydrated_original = False
+        if cur_type == GENERIC_TYPE and generic_pb is not None:
+            original = packed_original_step(generic_pb)
+            if original is not None:
+                pb = Msg(original)
+                cur_type = pb.int(1)
+                md = pb.msg(5) or Msg(b"")
+                rehydrated_original = True
 
-    def rehydrate(self):
-        """Turn a GENERIC tool step back into its typed step, like the CLI's rehydration.RehydrateStep."""
-        generic = self.pb.msg(STEP_GENERIC)
-        if generic is None:
-            return
-        original = packed_original_step(generic)
-        if original is not None:
-            self.pb = Msg(original)
-            self.type = self.pb.int(1)
-            self.md = self.pb.msg(5) or Msg(b"")
-            return
-        tc = self.md.msg(4)
-        if tc is None or tc.str(2) not in ("view_file", "read_file"):
-            return
-        try:
-            args = json.loads(tc.str(3) or "{}")
-        except json.JSONDecodeError:
-            return
-        path = next((args[k] for k in ("AbsolutePath", "Path", "FilePath") if isinstance(args.get(k), str) and args[k]), "")
-        if path:
-            self.type = 8  # VIEW_FILE
-            self.view_file_override = Msg(
-                b"\x0a" + _varint(len(path.encode())) + path.encode() + (b"\x88\x01\x01" if is_skill_file(path) else b"")
+        tc = md.msg(4)
+        tc_name = tc.str(2) if tc is not None else ""
+        tc_args_bytes = tc.bytes(3) if tc is not None else b""
+        tc_args: dict = {}
+        if tc_args_bytes:
+            try:
+                parsed_args = json.loads(tc_args_bytes.decode("utf-8", errors="replace"))
+                if isinstance(parsed_args, dict):
+                    tc_args = parsed_args
+            except json.JSONDecodeError:
+                pass
+
+        vf_override_path: str | None = None
+        vf_override_skill = False
+        if cur_type == GENERIC_TYPE and generic_pb is not None and not rehydrated_original:
+            if tc_name in ("view_file", "read_file") and tc_args:
+                path = next(
+                    (tc_args[k] for k in ("AbsolutePath", "Path", "FilePath") if isinstance(tc_args.get(k), str) and tc_args[k]),
+                    "",
+                )
+                if path:
+                    cur_type = 8  # VIEW_FILE
+                    vf_override_path = path
+                    vf_override_skill = is_skill_file(path)
+
+        self.type = cur_type
+        self.status = cur_status
+
+        generic_res = generic_pb.msg(2) if generic_pb is not None else None
+        generic_res_bytes = generic_res.bytes(1) if generic_res is not None else b""
+        flags = _FLAG_DETACHED_BG if (generic_res_bytes and _BG_TASK_MARKER_BYTES in generic_res_bytes) else 0
+
+        ui = pb.msg(STEP_USER_INPUT)
+        if ui is not None:
+            flags |= _FLAG_HAS_UI
+            raw_ui = (ui.str(2) or ui.str(1) or "").strip()
+            if raw_ui:
+                m_req = USER_REQ_RE.search(raw_ui)
+                body = (m_req.group(1) if m_req else raw_ui).strip()
+                if body == "/compact" or body.startswith("/compact "):
+                    flags |= _FLAG_COMPACT_CMD
+
+        pr = pb.msg(STEP_PLANNER_RESPONSE)
+        if pr is not None:
+            pr_tuple: tuple[str, str] | None = (
+                " ".join(_first_clean_line(pr.str(1)).split())[:_FIRST_LINE_CAP],
+                " ".join(_first_clean_line(pr.str(8)).split())[:_FIRST_LINE_CAP],
             )
-
-    def payload(self, fn: int) -> Msg | None:
-        if fn == STEP_VIEW_FILE and self.view_file_override is not None:
-            return self.view_file_override
-        return self.pb.msg(fn)
-
-
-def _varint(n: int) -> bytes:
-    out = b""
-    while True:
-        b = n & 0x7F
-        n >>= 7
-        if n:
-            out += bytes([b | 0x80])
         else:
-            return out + bytes([b])
+            pr_tuple = None
+        self.pr = pr_tuple
 
+        tc_out_tok = md.int(23, signed32=True)
+        u = md.msg(9)
+        if u is not None:
+            u_inp, u_out, u_cache_r = u.int(2), u.int(3), u.int(5)
+            u_cache_w, u_think, u_resp = u.int(6), u.int(9), u.int(10)
+            self.usage = (
+                (u_inp, u_out, u_cache_r, u_cache_w, u_think, u_resp)
+                if (u_inp or u_out or u_cache_r or u_cache_w or u_think or u_resp)
+                else None
+            )
+            tok = u_out
+        else:
+            u_inp = u_out = u_cache_r = 0
+            self.usage = None
+            if ui is not None:
+                n = len(ui.bytes(2))
+                tok = max(1, go_div4(n)) if n else 0
+            elif pr is not None:
+                n = len(pr.bytes(1))
+                tok = max(1, go_div4(n)) if n else 0
+            elif tc_out_tok > 0:
+                tok = tc_out_tok
+            else:
+                n = len(tc_args_bytes)
+                tok = max(1, go_div4(n)) if n else 0
+        self.tokens = tok
+        self.post_turn_tokens = (
+            tok + go_div4(len(generic_res_bytes))
+            if (tc_out_tok <= 0 and generic_res_bytes)
+            else tok
+        )
 
-def estimate_step_tokens(step: Step) -> int:
-    ui = step.payload(STEP_USER_INPUT)
-    pr = step.payload(STEP_PLANNER_RESPONSE)
-    if ui is not None:
-        n = len(ui.bytes(2))  # user_response
-    elif pr is not None:
-        n = len(pr.bytes(1))  # response
-    else:
-        tc = step.md.msg(4)  # tool_call
-        n = len(tc.bytes(3)) if tc else 0  # arguments_json
-        out = step.md.int(23, signed32=True)  # tool_call_output_tokens
-        if out > 0:
-            return out
-    if n == 0:
-        return 0
-    return max(1, go_div4(n))
+        retry_msgs = md.msgs(28) if md.has(28) else []
+        if retry_msgs:
+            extra_md_retries = max(0, len(retry_msgs) - 1)
+            if u_inp == 0 and u_out == 0 and u_cache_r == 0:
+                r_inp = r_out = r_cache = r_think = r_resp = 0
+                for ri in retry_msgs:
+                    ru = ri.msg(2)
+                    if ru is None:
+                        continue
+                    r_inp += ru.int(2)
+                    r_out += ru.int(3)
+                    r_cache += ru.int(5)
+                    r_think += ru.int(9)
+                    r_resp += ru.int(10)
+                self.retry_meta = (extra_md_retries, r_inp, r_out, r_cache, r_think, r_resp)
+            elif extra_md_retries:
+                self.retry_meta = (extra_md_retries, 0, 0, 0, 0, 0)
+            else:
+                self.retry_meta = None
+        else:
+            self.retry_meta = None
 
+        m1, m6, m7, m8 = md.msg(1), md.msg(6), md.msg(7), md.msg(8)
+        t_create = pb_seconds(m1)
+        t_view = pb_seconds(m6)
+        t_end7 = pb_seconds(m7)
+        t_end8 = pb_seconds(m8)
+        self.t_create = t_create
+        self.t_view = t_view
+        self.t_end7 = t_end7
+        self.t_end8 = t_end8
+        t_start_sec = 0
+        for m_ts in (m1, m6, m7, m8):
+            if m_ts is not None:
+                sec = m_ts.int(1)
+                if sec > 0:
+                    t_start_sec = sec
+                    break
+        t_end_sec = 0
+        for m_ts in (m8, m7, m6, m1):
+            if m_ts is not None:
+                sec = m_ts.int(1)
+                if sec > 0:
+                    t_end_sec = sec
+                    break
+        self.t_start_sec = t_start_sec
+        self.t_end_sec = t_end_sec
 
-def step_tokens(step: Step) -> int:
-    usage = step.md.msg(9)  # model_usage
-    if usage is not None:
-        return usage.int(3)  # output_tokens
-    return estimate_step_tokens(step)
+        ck = pb.msg(STEP_CHECKPOINT)
+        if ck is not None:
+            comp_tok = 0
+            for ri in reversed(retry_msgs):
+                ru = ri.msg(2)
+                if ru is None:
+                    continue
+                resp = ru.int(10)
+                if resp:
+                    comp_tok = resp
+                else:
+                    out_r, think_r = ru.int(3), ru.int(9)
+                    comp_tok = out_r - think_r if think_r < out_r else 0
+                break
+            if not comp_tok:
+                comp_tok = go_div4(len(ck.bytes(4)) + len(ck.bytes(5)) + len(ck.bytes(6)))
+            ck_tuple: tuple[int, bool, int, int, str, int] | None = (
+                ck.int(1),
+                ck.has(1),
+                ck.int(11),
+                ck.int(12),
+                ck.str(4),
+                comp_tok,
+            )
+        else:
+            ck_tuple = None
+        self.ck = ck_tuple
 
+        em = pb.msg(STEP_ERROR_MESSAGE)
+        if cur_type == 17 or em is not None:
+            err = em.msg(3) if em is not None else None
+            title = (err.str(1) if err is not None else "").strip()
+            msg = (err.str(2) if err is not None else "").strip()
+            is_terminal = bool(
+                (em is not None and em.int(5) == 1)
+                or title.lower().startswith("agent execution terminated")
+            )
+            m_att = RETRY_ATTEMPT_RE.search(msg)
+            attempt = int(m_att.group(1)) if m_att else None
+            self.error = (is_terminal, attempt, title[:_ERROR_TITLE_CAP], _clean_retry_reason(title, msg))
+        else:
+            self.error = None
 
-def post_turn_step_tokens(step: Step) -> int:
-    base = step_tokens(step)
-    if step.md.int(23, signed32=True) <= 0 and step.generic_pb is not None:
-        res = step.generic_pb.msg(2)
-        if res is not None:
-            base += go_div4(len(res.bytes(1)))
-    return base
+        ca = pb.msg(STEP_CODE_ACTION)
+        ca_res = ca.msg(2) if ca is not None else None
+        ca_edit = ca_res.msg(1) if ca_res is not None else None
+        ca_uri = ca_edit.str(8) if ca_edit is not None else ""
+        if ca_edit is not None:
+            if ca.int(21):
+                flags |= _FLAG_CA_ARTIFACT
+            if ca.int(24):
+                flags |= _FLAG_CA_KNOWLEDGE
+
+        if vf_override_path is not None:
+            vf_uri = vf_override_path
+            if vf_override_skill:
+                flags |= _FLAG_SKILL_FILE
+        else:
+            vf = pb.msg(STEP_VIEW_FILE)
+            vf_uri = vf.str(1) if vf is not None else ""
+            if vf is not None and vf.int(17):
+                flags |= _FLAG_SKILL_FILE
+
+        self.flags = flags
+        keep_ca_uri = ca_uri if (flags & (_FLAG_CA_ARTIFACT | _FLAG_CA_KNOWLEDGE)) else ""
+        keep_skill_uri = vf_uri if (flags & _FLAG_SKILL_FILE) else ""
+        self.file_refs = (keep_ca_uri, keep_skill_uri) if (keep_ca_uri or keep_skill_uri) else None
+
+        tool, args = tc_name, tc_args
+        if not args and generic_pb is not None:
+            kv = {m.str(1): m.str(2) for m in generic_pb.msgs(1) if m.str(1)}
+            if kv:
+                args = {k: v.strip('"') if isinstance(v, str) else v for k, v in kv.items()}
+                if not tool and ("Role" in args or "TypeName" in args):
+                    tool = "invoke_subagent"
+
+        subagent_meta: tuple[str, str, str] | None = None
+        if generic_res_bytes and (tool == "invoke_subagent" or cur_type == 127):
+            tc_skip = cur_type != 127 and (
+                (tc is not None and bool(tc_name) and tc_name != "invoke_subagent")
+                or (tc is None and generic_pb is None)
+            )
+            if not tc_skip:
+                m_sub = UUID_RE.search(generic_res_bytes.decode("utf-8", errors="replace"))
+                if m_sub:
+                    role = str(args.get("Role") or "").strip().strip('"')
+                    type_name = str(args.get("TypeName") or "").strip().strip('"')
+                    subagent_meta = (m_sub.group(1), role, type_name)
+        self.subagent_meta = subagent_meta
+
+        status_name = "done" if (flags & _FLAG_DETACHED_BG) else STEP_STATUS_NAMES.get(cur_status, "done")
+        self.summary = _extract_step_summary(
+            status_name,
+            cur_type,
+            cur_status,
+            tool,
+            args,
+            vf_uri,
+            ca_uri,
+            ck_tuple,
+            pr_tuple,
+            t_create,
+            t_view,
+        )
 
 
 def effective_budget_tokens(steps: list[Step], gen: Msg | None, st: dict) -> int:
@@ -355,67 +676,43 @@ def effective_budget_tokens(steps: list[Step], gen: Msg | None, st: dict) -> int
         return st["total"]
     ckpt_pos = -1
     for i, s in enumerate(steps):
-        if s.payload(STEP_CHECKPOINT) is not None and s.status == STATUS_DONE:
+        if s.ck is not None and s.status == STATUS_DONE:
             ckpt_pos = i
     pos_last = -1
     prefix_tok = 0
     for i in range(len(steps) - 1, ckpt_pos, -1):
         s = steps[i]
-        if s.payload(STEP_PLANNER_RESPONSE) is None:
+        if s.pr is None or s.usage is None:
             continue
-        u = s.md.msg(9)
-        if u is None:
-            continue
-        inp, out_tok, cache_r, cache_w = u.int(2), u.int(3), u.int(5), u.int(6)
+        inp, out_tok, cache_r, cache_w, _, _ = s.usage
         if inp + cache_r + cache_w > 0:
             pos_last = i
             prefix_tok = inp + cache_r + cache_w + out_tok
             break
     if pos_last >= 0:
-        delta_tok = sum(
-            post_turn_step_tokens(s)
-            for s in steps[pos_last + 1 :]
-            if s.payload(STEP_CHECKPOINT) is None
-        )
+        delta_tok = sum(s.post_turn_tokens for s in steps[pos_last + 1 :] if s.ck is None)
         return max(st["total"], prefix_tok + delta_tok)
     return st["total"]
 
 
-def compaction_tokens(step: Step) -> int:
-    for ri in reversed(step.md.msgs(28)):  # retry_infos
-        usage = ri.msg(2)
-        if usage is None:
-            continue
-        resp = usage.int(10)
-        if resp:
-            return resp
-        out, thinking = usage.int(3), usage.int(9)
-        return out - thinking if thinking < out else 0
-    return 0
-
-
 def checkpoint_summary_tokens(step: Step) -> int:
-    t = compaction_tokens(step)
-    if t:
-        return t
-    ck = step.payload(STEP_CHECKPOINT) or Msg(b"")
-    return go_div4(len(ck.bytes(4)) + len(ck.bytes(5)) + len(ck.bytes(6)))
+    return step.ck[5] if step.ck is not None else 0
 
 
 def checkpoint_newer_than_generation(steps: list[Step], chat_start: Msg | None) -> tuple[int, Step | None]:
     i = len(steps) - 1
     while i >= 0:
         s = steps[i]
-        if s.payload(STEP_CHECKPOINT) is not None and s.status == STATUS_DONE:
+        if s.ck is not None and s.status == STATUS_DONE:
             break
         i -= 1
     if i < 0:
         return -1, None
     for s in steps[i + 1 :]:
-        if s.payload(STEP_PLANNER_RESPONSE) is not None and s.status == STATUS_DONE:
+        if s.pr is not None and s.status == STATUS_DONE:
             return -1, None
     gen_ck = chat_start.int(2, signed32=True) if chat_start is not None else -1
-    ck_idx = steps[i].payload(STEP_CHECKPOINT).int(1)
+    ck_idx = steps[i].ck[0]
     if gen_ck >= ck_idx:
         return -1, None
     return i, steps[i]
@@ -488,7 +785,7 @@ def collect_stats(steps: list[Step], gen: Msg | None, limit: int) -> dict:
 
     for pos, step in enumerate(steps):
         cat = step_category(step.type)
-        tok = step_tokens(step)
+        tok = step.tokens
         counted = 0 if has_newer and newer_pos > pos else tok
         if cat == CAT_USER:
             st["user"] += counted
@@ -498,33 +795,30 @@ def collect_stats(steps: list[Step], gen: Msg | None, limit: int) -> dict:
             st["tool"] += counted
         elif cat == CAT_CHECKPOINT:
             st["checkpoint"] += tok
-            ck = step.payload(STEP_CHECKPOINT)
-            if ck is not None:
+            if step.ck is not None:
+                ck_idx, _, ck_start, ck_end, ck_intent, _ = step.ck
                 checkpoints.append({
-                    "index": ck.int(1),
-                    "start": ck.int(11),
-                    "end": ck.int(12),
-                    "intent": ck.str(4),
+                    "index": ck_idx,
+                    "start": ck_start,
+                    "end": ck_end,
+                    "intent": ck_intent,
                 })
         else:
             st["system_messages"] += counted
 
-        ca = step.payload(STEP_CODE_ACTION)
-        result = ca.msg(2) if ca is not None else None
-        edit = result.msg(1) if result is not None else None
-        if edit is not None:
-            uri = edit.str(8)  # absolute_uri
+        flags = step.flags
+        if flags & (_FLAG_CA_ARTIFACT | _FLAG_CA_KNOWLEDGE):
+            uri = step.file_refs[0] if step.file_refs is not None else ""
             short = shorten_path(uri)
-            if ca.int(21) and uri not in seen_a:  # is_artifact_file
+            if (flags & _FLAG_CA_ARTIFACT) and uri not in seen_a:
                 seen_a.add(uri)
                 artifacts.append((short, tok))
-            if ca.int(24) and uri not in seen_k:  # is_knowledge_file
+            if (flags & _FLAG_CA_KNOWLEDGE) and uri not in seen_k:
                 seen_k.add(uri)
                 knowledge.append((short, tok))
 
-        vf = step.payload(STEP_VIEW_FILE)
-        if vf is not None and vf.int(17):  # is_skill_file
-            uri = vf.str(1)
+        if flags & _FLAG_SKILL_FILE:
+            uri = step.file_refs[1] if step.file_refs is not None else ""
             if uri not in seen_s:
                 seen_s.add(uri)
                 skill_files.append((shorten_path(uri), tok))
@@ -596,7 +890,7 @@ def collect_stats(steps: list[Step], gen: Msg | None, limit: int) -> dict:
         st["active_checkpoint"] = chat_start.int(2, signed32=True)
     if has_newer:
         st["agent"] += checkpoint_summary_tokens(newer_step)
-        st["active_checkpoint"] = newer_step.payload(STEP_CHECKPOINT).int(1)
+        st["active_checkpoint"] = newer_step.ck[0]
 
     st["total"] = sum(st[k] for k in (
         "user", "agent", "tool", "system_messages", "system_prompt", "system_tools", "system_overhead",
@@ -638,10 +932,9 @@ def collect_cache_stats(steps: list[Step], gen: Msg | None = None) -> dict:
     last_cache_read = 0
 
     for s in steps:
-        u = s.md.msg(9)
-        if u is None:
+        if s.usage is None:
             continue
-        inp, out_tok, cache = u.int(2), u.int(3), u.int(5)
+        inp, out_tok, cache, _, _, _ = s.usage
         if inp > 0 or out_tok > 0 or cache > 0:
             turns += 1
             total_input += inp
@@ -706,22 +999,20 @@ def collect_output_stats(steps: list[Step], gen: Msg | None = None) -> dict:
     last_step_timed = False
 
     for s in steps:
-        u = s.md.msg(9)
-        if u is None:
+        if s.usage is None:
             continue
-        inp, out_tok, cache = u.int(2), u.int(3), u.int(5)
+        inp, out_tok, cache, _, think_tok, resp_tok = s.usage
         if out_tok <= 0:
             continue
-        think_tok, resp_tok = u.int(9), u.int(10)
         total_out += out_tok
         last_out = out_tok
         last_think = think_tok
         last_resp = resp_tok
         last_sig = (inp, out_tok, cache)
 
-        t_create = pb_seconds(s.md.msg(1))
-        t_view = pb_seconds(s.md.msg(6))
-        t_end = pb_seconds(s.md.msg(7)) or pb_seconds(s.md.msg(8))
+        t_create = s.t_create
+        t_view = s.t_view
+        t_end = s.t_end7 or s.t_end8
         if t_create > 0.0 and t_end > t_create:
             dur = t_end - t_create
             ttft = max(0.0, min(dur, t_view - t_create)) if t_view >= t_create else 0.0
@@ -1096,7 +1387,7 @@ class ReportCache:
     """In-memory incremental cache for persistent worker mode."""
 
     MAX_CONVERSATIONS = 4
-    MAX_SUBAGENTS = 256
+    MAX_SUBAGENTS = 2048
 
     def __init__(self):
         self.conversations: dict[str, dict] = {}
@@ -1177,8 +1468,6 @@ class ReportCache:
                     idxs = entry["idxs"]
                     idx_to_pos = entry["idx_to_pos"]
                     pending = entry["pending_idxs"]
-                    sum_main = entry["step_summaries_main"]
-                    sum_sub = entry["step_summaries_sub"]
 
                     # Refresh previously in-flight historical steps
                     for r in updated_old:
@@ -1187,8 +1476,6 @@ class ReportCache:
                         if pos is not None and pos < tail_pos:
                             st = Step(pos, r[4] or b"", r[1], r[2], r[3])
                             steps[pos] = st
-                            sum_main.pop(pos, None)
-                            sum_sub.pop(pos, None)
                             if st.status in INFLIGHT_STEP_STATUSES:
                                 pending.add(r_idx)
                             else:
@@ -1199,8 +1486,6 @@ class ReportCache:
                         old_idx = idxs[old_pos]
                         idx_to_pos.pop(old_idx, None)
                         pending.discard(old_idx)
-                        sum_main.pop(old_pos, None)
-                        sum_sub.pop(old_pos, None)
                     del steps[tail_pos:]
                     del idxs[tail_pos:]
 
@@ -1229,8 +1514,6 @@ class ReportCache:
                     "idxs": idxs,
                     "idx_to_pos": idx_to_pos,
                     "pending_idxs": pending,
-                    "step_summaries_main": {},
-                    "step_summaries_sub": {},
                     "gen_sig": None,
                     "gen": None,
                     "tmb": None,
@@ -1301,262 +1584,38 @@ def parse_trajectory_lineage(tmb: Msg | None, conv_id: str) -> dict:
 
 def step_timestamps(steps: list[Step], created_at: int = 0) -> tuple[int, int, int]:
     start_ts = created_at
-    if not start_ts and steps:
-        for fn in (1, 6, 7, 8):
-            m = steps[0].md.msg(fn)
-            if m and m.int(1) > 0:
-                start_ts = m.int(1)
-                break
+    if not start_ts and steps and steps[0].t_start_sec > 0:
+        start_ts = steps[0].t_start_sec
     end_ts = start_ts
     for step in reversed(steps):
-        found = 0
-        for fn in (8, 7, 6, 1):
-            m = step.md.msg(fn)
-            if m and m.int(1) > 0:
-                found = m.int(1)
-                break
-        if found:
-            end_ts = max(start_ts, found)
+        if step.t_end_sec > 0:
+            end_ts = max(start_ts, step.t_end_sec)
             break
     duration = max(0, end_ts - start_ts) if start_ts and end_ts else 0
     return start_ts, end_ts, duration
 
 
-def extract_tool_call(step: Step) -> tuple[str, dict]:
-    tc = step.md.msg(4)
-    tool = tc.str(2) if tc is not None else ""
-    args: dict = {}
-    if tc is not None and tc.str(3):
-        try:
-            parsed = json.loads(tc.str(3))
-            if isinstance(parsed, dict):
-                args = parsed
-        except json.JSONDecodeError:
-            pass
-    if not args and step.generic_pb is not None:
-        kv = {m.str(1): m.str(2) for m in step.generic_pb.msgs(1) if m.str(1)}
-        if kv:
-            args = {k: v.strip('"') if isinstance(v, str) else v for k, v in kv.items()}
-            if not tool and ("Role" in args or "TypeName" in args):
-                tool = "invoke_subagent"
-    return tool, args
-
-
-BG_TASK_MARKER = "Tool is running as a background task"
-
-
 def _is_detached_background_step(step: Step) -> bool:
-    if step.generic_pb is not None:
-        res = step.generic_pb.msg(2)
-        if res is not None and BG_TASK_MARKER in res.str(1):
-            return True
-    return False
+    return bool(step.flags & _FLAG_DETACHED_BG)
 
 
 def summarize_step(step: Step, is_subagent: bool = False) -> dict | None:
-    status_name = "done" if _is_detached_background_step(step) else STEP_STATUS_NAMES.get(step.status, "done")
-    tool, args = extract_tool_call(step)
-
-    if tool in ("read_file", "view_file") or (step.type == 8 and not tool):
-        path = next(
-            (args[k] for k in ("Path", "AbsolutePath", "FilePath") if isinstance(args.get(k), str) and args[k]),
-            "",
-        )
-        if not path:
-            vf = step.payload(STEP_VIEW_FILE)
-            path = vf.str(1) if vf is not None else ""
-        short = shorten_path(path) if path else "file"
-        base = Path(short.rstrip("/")).name or short
-        start, end = args.get("StartLine"), args.get("EndLine")
-        rng = f" (L{start}-{end})" if start and end else (f" (L{start}+)" if start else "")
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "tool": tool or "view_file",
-            "label": f"Read {base}{rng}",
-            "detail": short,
-        }
-
-    if tool == "run_command" or step.type == 21:
-        summary = str(args.get("toolSummary") or "").strip()
-        cmd = str(args.get("CommandLine") or "").strip()
-        first_cmd = cmd.splitlines()[0].strip() if cmd else ""
-        label = f"Run: {truncate_text(summary or first_cmd or 'command', 48)}"
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "tool": "run_command",
-            "label": label,
-            "detail": truncate_text(first_cmd, 80),
-        }
-
-    if tool in ("edit_file", "write_file", "replace_file_content", "multi_replace_file_content") or step.type == 5:
-        path = next(
-            (args[k] for k in ("Path", "TargetFile", "AbsolutePath") if isinstance(args.get(k), str) and args[k]),
-            "",
-        )
-        if not path:
-            ca = step.payload(STEP_CODE_ACTION)
-            res = ca.msg(2) if ca is not None else None
-            ed = res.msg(1) if res is not None else None
-            path = ed.str(8) if ed is not None else ""
-        short = shorten_path(path) if path else "file"
-        base = Path(short.rstrip("/")).name or short
-        verb = "Write" if tool == "write_file" else "Edit"
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "tool": tool or "code_action",
-            "label": f"{verb} {base}",
-            "detail": short,
-        }
-
-    if tool in ("grep_search", "find_by_name") or step.type in (7, 25):
-        q = str(args.get("Query") or args.get("Pattern") or "").strip()
-        label = f"Search: {truncate_text(q, 42)}" if q else "Search files"
-        detail = shorten_path(str(args.get("SearchPath") or args.get("SearchDirectory") or ""))
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "tool": tool or "search",
-            "label": label,
-            "detail": detail,
-        }
-
+    s = step.summary
+    if s is None:
+        return None
+    status_name, tool, label, detail, phase = s
     if tool == "send_message":
-        msg = str(args.get("Message") or "").strip()
-        first_line = next((ln.lstrip("# ").strip() for ln in msg.splitlines() if ln.strip()), "")
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "tool": "send_message",
-            "label": "Sent report to parent" if is_subagent else "Sent message to agent",
-            "detail": truncate_text(first_line, 80),
-        }
-
-    if tool == "invoke_subagent" or step.type == 127:
-        role = str(args.get("Role") or args.get("TypeName") or "subagent").strip().strip('"')
-        tname = str(args.get("TypeName") or "").strip().strip('"')
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "tool": "invoke_subagent",
-            "label": f"Spawned: {truncate_text(role, 44)}",
-            "detail": tname,
-        }
-
-    if tool == "call_mcp_tool" or step.type == 38:
-        srv = str(args.get("ServerName") or "").strip()
-        tn = str(args.get("ToolName") or "").strip()
-        target = f"{srv}/{tn}".strip("/") or "mcp"
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "tool": "call_mcp_tool",
-            "label": f"MCP: {target}",
-            "detail": "",
-        }
-
-    if tool == "ask_question" or step.type == 138:
-        qs = args.get("questions")
-        q0 = str(qs[0].get("question") or "").strip() if isinstance(qs, list) and qs and isinstance(qs[0], dict) else ""
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "tool": "ask_question",
-            "label": f"Ask: {truncate_text(q0, 44)}" if q0 else "Ask user question",
-            "detail": truncate_text(q0, 80),
-        }
-
-    if tool == "search_web" or step.type == 33:
-        q = str(args.get("query") or "").strip()
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "tool": "search_web",
-            "label": f"Web search: {truncate_text(q, 40)}" if q else "Web search",
-            "detail": truncate_text(q, 80),
-        }
-
-    if tool:
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "tool": tool,
-            "label": f"Tool: {tool}",
-            "detail": "",
-        }
-
-    if step.type == 23 or step.payload(STEP_CHECKPOINT) is not None:
-        ck = step.payload(STEP_CHECKPOINT)
-        has_idx = ck is not None and ck.has(1)
-        num = (ck.int(1) + 1) if has_idx else 1
-        intent = (ck.str(4) if ck is not None else "").strip()
-        if step.status in (STATUS_PENDING, STATUS_RUNNING, STATUS_GENERATING, STATUS_WAITING):
-            suffix = f" (Checkpoint #{num})" if has_idx else ""
-            return {
-                "idx": step.pos,
-                "status": "compacting",
-                "phase": "compacting",
-                "tool": "checkpoint",
-                "label": f"Compacting context…{suffix}",
-                "detail": truncate_text(intent, 72),
-            }
-        return {
-            "idx": step.pos,
-            "status": status_name,
-            "phase": "done",
-            "tool": "checkpoint",
-            "label": f"Compacted context (Checkpoint #{num})",
-            "detail": truncate_text(intent, 72),
-        }
-
-    if step.type == 15 or step.payload(STEP_PLANNER_RESPONSE) is not None:
-        pr = step.payload(STEP_PLANNER_RESPONSE)
-        resp_line = _first_clean_line(pr.str(1) if pr is not None else "")
-        think_line = _first_clean_line(pr.str(8) if pr is not None else "")
-        t_create = pb_seconds(step.md.msg(1))
-        t_view = pb_seconds(step.md.msg(6))
-        has_first_token = (t_create > 0.0 and t_view >= t_create) or bool(resp_line or think_line)
-        if step.status in (STATUS_GENERATING, STATUS_PENDING, STATUS_RUNNING, STATUS_WAITING):
-            if not has_first_token:
-                return {
-                    "idx": step.pos,
-                    "status": "waiting_ttft",
-                    "phase": "waiting_ttft",
-                    "tool": "response",
-                    "label": "Waiting for first token…",
-                    "detail": "",
-                }
-            if think_line and not resp_line:
-                return {
-                    "idx": step.pos,
-                    "status": "generating",
-                    "phase": "thinking",
-                    "tool": "response",
-                    "label": f"Thinking: {truncate_text(think_line, 44)}",
-                    "detail": truncate_text(think_line, 80),
-                }
-            return {
-                "idx": step.pos,
-                "status": "generating",
-                "phase": "generating",
-                "tool": "response",
-                "label": "Generating response…",
-                "detail": truncate_text(resp_line, 72),
-            }
-        first_line = resp_line or think_line
-        if first_line:
-            prefix = "Thinking" if (think_line and not resp_line) else "Response"
-            return {
-                "idx": step.pos,
-                "status": status_name,
-                "phase": "done",
-                "tool": "response",
-                "label": f"{prefix}: {truncate_text(first_line, 44)}",
-                "detail": truncate_text(first_line, 80),
-            }
-    return None
+        label = "Sent report to parent" if is_subagent else "Sent message to agent"
+    out = {
+        "idx": step.pos,
+        "status": status_name,
+        "tool": tool,
+        "label": label,
+        "detail": detail,
+    }
+    if phase:
+        out["phase"] = phase
+    return out
 
 
 MAIN_RECENT_STEPS_MAX = 24
@@ -1580,22 +1639,17 @@ def _clean_retry_reason(title: str, msg: str) -> str:
 
 
 def _parse_error_step(step: Step) -> dict | None:
-    if step.type != 17 and step.payload(STEP_ERROR_MESSAGE) is None:
+    err = step.error
+    if err is None:
         return None
-    em = step.payload(STEP_ERROR_MESSAGE)
-    err = em.msg(3) if em is not None else None
-    title = (err.str(1) if err is not None else "").strip()
-    msg = (err.str(2) if err is not None else "").strip()
-    is_terminal = bool((em is not None and em.int(5) == 1) or title.lower().startswith("agent execution terminated"))
-    m_att = RETRY_ATTEMPT_RE.search(msg)
-    attempt = int(m_att.group(1)) if m_att else None
+    is_terminal, attempt, title, reason = err
     return {
         "idx": step.pos,
         "ts": _step_last_timestamp(step),
         "is_terminal": is_terminal,
         "attempt": attempt,
         "title": title,
-        "reason": _clean_retry_reason(title, msg),
+        "reason": reason,
     }
 
 
@@ -1605,57 +1659,41 @@ def _retry_label(attempt: int, reason: str) -> str:
 
 
 def _is_compact_user_input(step: Step) -> bool:
-    if step.type != 14 and step.payload(STEP_USER_INPUT) is None:
-        return False
-    ui = step.payload(STEP_USER_INPUT)
-    if ui is None:
-        return False
-    raw = (ui.str(2) or ui.str(1) or "").strip()
-    if not raw:
-        return False
-    m = USER_REQ_RE.search(raw)
-    body = (m.group(1) if m else raw).strip()
-    return body == "/compact" or body.startswith("/compact ")
+    return bool(step.flags & _FLAG_COMPACT_CMD)
 
 
 def _step_start_timestamp(step: Step) -> float:
-    for fn in (1, 6, 7, 8):
-        ts = pb_seconds(step.md.msg(fn))
+    for ts in (step.t_create, step.t_view, step.t_end7, step.t_end8):
         if ts > 0.0:
             return ts
     return 0.0
 
 
 def _step_last_timestamp(step: Step) -> float:
-    for fn in (8, 7, 6, 1):
-        ts = pb_seconds(step.md.msg(fn))
+    for ts in (step.t_end8, step.t_end7, step.t_view, step.t_create):
         if ts > 0.0:
             return ts
     return 0.0
 
 
 def _extract_step_metrics(step: Step) -> dict:
-    inp = out_tok = cache_read = think_tok = resp_tok = 0
-    u = step.md.msg(9)
-    if u is not None:
-        inp, out_tok, cache_read = u.int(2), u.int(3), u.int(5)
-        think_tok, resp_tok = u.int(9), u.int(10)
-    if inp == 0 and out_tok == 0 and cache_read == 0:
-        for ri in step.md.msgs(28):
-            ru = ri.msg(2)
-            if ru is None:
-                continue
-            inp += ru.int(2)
-            out_tok += ru.int(3)
-            cache_read += ru.int(5)
-            think_tok += ru.int(9)
-            resp_tok += ru.int(10)
+    if step.usage is not None:
+        inp, out_tok, cache_read, _, think_tok, resp_tok = step.usage
+    else:
+        inp = out_tok = cache_read = think_tok = resp_tok = 0
+    if inp == 0 and out_tok == 0 and cache_read == 0 and step.retry_meta is not None:
+        _, r_inp, r_out, r_cache, r_think, r_resp = step.retry_meta
+        inp += r_inp
+        out_tok += r_out
+        cache_read += r_cache
+        think_tok += r_think
+        resp_tok += r_resp
     if out_tok > 0 and resp_tok == 0 and think_tok > 0:
         resp_tok = max(0, out_tok - think_tok)
 
-    t_create = pb_seconds(step.md.msg(1))
-    t_view = pb_seconds(step.md.msg(6))
-    t_end = pb_seconds(step.md.msg(7)) or pb_seconds(step.md.msg(8))
+    t_create = step.t_create
+    t_view = step.t_view
+    t_end = step.t_end7 or step.t_end8
     t_start = t_create if t_create > 0.0 else _step_start_timestamp(step)
     ttft: float | None = None
     dur: float | None = None
@@ -1760,7 +1798,6 @@ def aggregate_observed_steps(
     gen: Msg | None = None,
     is_subagent: bool = False,
     term_step_idx: int = -1,
-    step_summaries: dict[int, dict | None] | None = None,
 ) -> list[dict]:
     entries: list[dict] = []
     active_llm: dict | None = None
@@ -1771,7 +1808,7 @@ def aggregate_observed_steps(
     pre_retry_ready_ts = 0.0
 
     for step in steps:
-        if step.type == 14 or step.payload(STEP_USER_INPUT) is not None:
+        if step.type == 14 or (step.flags & _FLAG_HAS_UI):
             active_llm = None
             pending_retries.clear()
             pre_retry_ready_ts = 0.0
@@ -1779,7 +1816,7 @@ def aggregate_observed_steps(
             prev_ready_ts = ts if ts > 0.0 else 0.0
             continue
 
-        if step.type == 23 or step.payload(STEP_CHECKPOINT) is not None:
+        if step.type == 23 or step.ck is not None:
             active_llm = None
             pending_retries.clear()
             pre_retry_ready_ts = 0.0
@@ -1788,11 +1825,7 @@ def aggregate_observed_steps(
                 prev_ready_ts = ts if ts > 0.0 else 0.0
             else:
                 prev_ready_ts = 0.0
-            ck_sum = (
-                step_summaries[step.pos]
-                if (step_summaries is not None and step.pos in step_summaries)
-                else summarize_step(step, is_subagent=is_subagent)
-            )
+            ck_sum = summarize_step(step, is_subagent=is_subagent)
             if ck_sum is not None:
                 entries.append({
                     "idx": step.pos,
@@ -1820,20 +1853,18 @@ def aggregate_observed_steps(
                 prev_ready_ts = 0.0
             continue
 
-        if step.type == 15 or step.payload(STEP_PLANNER_RESPONSE) is not None:
+        if step.type == 15 or step.pr is not None:
             if last_pr_entry is not None and last_pr_entry["has_usage"]:
                 prev_pr_sig = (
                     last_pr_entry["input_tokens"],
                     last_pr_entry["output_tokens"],
                     last_pr_entry["cache_read_tokens"],
                 )
-            pr = step.payload(STEP_PLANNER_RESPONSE)
-            resp_line = _first_clean_line(pr.str(1) if pr is not None else "")
-            think_line = _first_clean_line(pr.str(8) if pr is not None else "")
+            resp_line, think_line = step.pr if step.pr is not None else ("", "")
             in_flight = step.status in INFLIGHT_STEP_STATUSES
             status_name = "generating" if in_flight else STEP_STATUS_NAMES.get(step.status, "done")
-            t_create = pb_seconds(step.md.msg(1))
-            extra_md_retries = max(0, len(step.md.msgs(28)) - 1)
+            t_create = step.t_create
+            extra_md_retries = step.retry_meta[0] if step.retry_meta is not None else 0
             retry_count = len(pending_retries) + extra_md_retries
             prep_seconds: float | None = None
             retry_seconds: float | None = None
@@ -1882,11 +1913,7 @@ def aggregate_observed_steps(
                 prev_ready_ts = ts
             continue
 
-        tsum = (
-            step_summaries[step.pos]
-            if (step_summaries is not None and step.pos in step_summaries)
-            else summarize_step(step, is_subagent=is_subagent)
-        )
+        tsum = summarize_step(step, is_subagent=is_subagent)
         if tsum is None:
             continue
         pending_retries.clear()
@@ -1896,7 +1923,7 @@ def aggregate_observed_steps(
             if ts > prev_ready_ts:
                 prev_ready_ts = ts
         elif _is_detached_background_step(step):
-            t_done = pb_seconds(step.md.msg(8)) or pb_seconds(step.md.msg(7))
+            t_done = step.t_end8 or step.t_end7
             if t_done > prev_ready_ts:
                 prev_ready_ts = t_done
         if active_llm is not None:
@@ -2019,20 +2046,12 @@ def collect_activity_summary(
     term_step_idx: int,
     is_subagent: bool = False,
     max_recent: int = MAIN_RECENT_STEPS_MAX,
-    cached_summaries: dict[int, dict | None] | None = None,
 ) -> dict:
     start_ts, end_ts, duration = step_timestamps(steps, created_at)
     raw_summaries: list[dict] = []
-    step_summaries: dict[int, dict | None] = {}
     has_reported = False
     for s in steps:
-        if cached_summaries is not None and s.pos in cached_summaries:
-            summary = cached_summaries[s.pos]
-        else:
-            summary = summarize_step(s, is_subagent=is_subagent)
-            if cached_summaries is not None:
-                cached_summaries[s.pos] = summary
-        step_summaries[s.pos] = summary
+        summary = summarize_step(s, is_subagent=is_subagent)
         if summary is not None:
             raw_summaries.append(summary)
             if is_subagent and summary["tool"] == "send_message" and s.status == STATUS_DONE:
@@ -2053,7 +2072,6 @@ def collect_activity_summary(
         gen,
         is_subagent=is_subagent,
         term_step_idx=term_step_idx,
-        step_summaries=step_summaries,
     )
     tail_observed = observed[-1] if observed else None
     tail_retrying = bool(tail_observed is not None and tail_observed["status"] == "retrying" and not last_terminated)
@@ -2076,12 +2094,12 @@ def collect_activity_summary(
     ):
         last_ts = 0.0
         for s in steps[tail_observed["idx"] + 1 : tail_observed["end_idx"] + 1]:
-            if _is_detached_background_step(s) and pb_seconds(s.md.msg(7)) == 0.0 and pb_seconds(s.md.msg(8)) == 0.0:
+            if _is_detached_background_step(s) and s.t_end7 == 0.0 and s.t_end8 == 0.0:
                 continue
             ts = _step_last_timestamp(s)
             if ts > last_ts:
                 last_ts = ts
-    elif last_detached_bg and pb_seconds(last_step.md.msg(7)) == 0.0 and pb_seconds(last_step.md.msg(8)) == 0.0:
+    elif last_detached_bg and last_step.t_end7 == 0.0 and last_step.t_end8 == 0.0:
         last_ts = 0.0
     else:
         last_ts = _step_last_timestamp(last_step)
@@ -2193,28 +2211,10 @@ def discover_subagents(
     order = 0
 
     for step in steps:
-        if step.type != 127:
-            tc = step.md.msg(4)
-            if tc is not None:
-                tname = tc.str(2)
-                if tname and tname != "invoke_subagent":
-                    continue
-            elif step.generic_pb is None:
-                continue
-        tool, args = extract_tool_call(step)
-        if tool != "invoke_subagent" and step.type != 127:
+        meta = step.subagent_meta
+        if meta is None:
             continue
-        sub_id = ""
-        if step.generic_pb is not None:
-            res = step.generic_pb.msg(2)
-            out_text = res.str(1) if res is not None else ""
-            m = UUID_RE.search(out_text)
-            if m:
-                sub_id = m.group(1)
-        if not sub_id:
-            continue
-        role = str(args.get("Role") or "").strip().strip('"')
-        type_name = str(args.get("TypeName") or "").strip().strip('"')
+        sub_id, role, type_name = meta
         if sub_id not in found:
             found[sub_id] = {
                 "conversation_id": sub_id,
@@ -2323,6 +2323,7 @@ def collect_subagent_summary(
     catalog: dict,
     cache: ReportCache | None = None,
     catalog_stamp: tuple[int, int] = (0, 0),
+    max_subagents: int | None = None,
 ) -> dict:
     sub_id = meta["conversation_id"]
     db_path = conv_dir / f"{sub_id}.db"
@@ -2448,7 +2449,8 @@ def collect_subagent_summary(
     if cache is not None and sub_cache_key is not None:
         cache.subagent_summaries.pop(sub_id, None)
         cache.subagent_summaries[sub_id] = (sub_cache_key, summary)
-        while len(cache.subagent_summaries) > cache.MAX_SUBAGENTS:
+        cap = max(cache.MAX_SUBAGENTS, max_subagents or 0)
+        while len(cache.subagent_summaries) > cap:
             cache.subagent_summaries.pop(next(iter(cache.subagent_summaries)))
     return summary
 
@@ -2598,11 +2600,6 @@ def build_report(
     model = catalog_entry.get("displayName") or model_name(gen)
     system_files = detect_system_files(os.path.expanduser("~"), workspace, app_dir)
     is_subagent = bool(lineage["parent_conversation_id"] or lineage["subagent_info"])
-    cached_summaries = (
-        (conv_entry["step_summaries_sub"] if is_subagent else conv_entry["step_summaries_main"])
-        if conv_entry is not None
-        else None
-    )
     activity = collect_activity_summary(
         steps,
         gen,
@@ -2611,12 +2608,19 @@ def build_report(
         term_step_idx,
         is_subagent=is_subagent,
         max_recent=MAIN_RECENT_STEPS_MAX,
-        cached_summaries=cached_summaries,
     )
 
     subagent_metas = discover_subagents(conv_id, steps, db_path.parent, cache=cache)
+    sub_cache_cap = max(cache.MAX_SUBAGENTS, len(subagent_metas) + 256) if cache is not None else None
     subagents = sort_subagents([
-        collect_subagent_summary(m, db_path.parent, catalog, cache=cache, catalog_stamp=catalog_stamp)
+        collect_subagent_summary(
+            m,
+            db_path.parent,
+            catalog,
+            cache=cache,
+            catalog_stamp=catalog_stamp,
+            max_subagents=sub_cache_cap,
+        )
         for m in subagent_metas
     ])
 

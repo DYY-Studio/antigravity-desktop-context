@@ -1248,6 +1248,62 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(out["p2"]["subagents"][0]["background_tasks_running"], 0)
 
 
+    def test_report_cache_subagent_dynamic_cap_no_thrashing(self):
+        self.db.close()
+        self.assertGreaterEqual(context_report.ReportCache.MAX_SUBAGENTS, 2048)
+        main_path = self.home / "many_subs.db"
+        main_db = ConversationDB(main_path)
+        main_db.step(USER_INPUT, payload_field=P_USER, payload=user_input("fan out"))
+        main_db.close()
+
+        sub_ids = [f"00000000-0000-4000-8000-{i:012d}" for i in range(6)]
+        for i, sid in enumerate(sub_ids):
+            sdb = ConversationDB(self.home / f"{sid}.db")
+            sdb.trajectory_meta(parent_id="many_subs", root_id="many_subs", role=f"W{i}", type_name="research", created_at=100 + i)
+            sdb.step(USER_INPUT, metadata=f(1, f(1, 100 + i)), payload_field=P_USER, payload=user_input("go"))
+            sdb.close()
+
+        cache = context_report.ReportCache()
+        cache.MAX_SUBAGENTS = 2  # smaller than len(sub_ids) to exercise dynamic floor
+        calls = 0
+        orig_load = context_report._load_conn_bundle
+
+        def counting_load(conn):
+            nonlocal calls
+            calls += 1
+            return orig_load(conn)
+
+        context_report._load_conn_bundle = counting_load
+        try:
+            p1, *_ = context_report.build_report(main_path, cache=cache)
+            self.assertEqual(len(p1["subagents"]), 6)
+            self.assertEqual(len(cache.subagent_summaries), 6)
+            self.assertEqual(calls, 6)
+            p2, *_ = context_report.build_report(main_path, cache=cache)
+            self.assertEqual(p2, p1)
+            self.assertEqual(calls, 6)  # 0 reloads on second pass
+        finally:
+            context_report._load_conn_bundle = orig_load
+
+    def test_step_uses_slots_and_drops_msg_and_raw_bytes(self):
+        big_out = "x" * 20_000
+        args = json.dumps({"CommandLine": "cat huge.txt", "toolSummary": "Read huge file"})
+        md = m(f(1, ts_pb(1000.0)), f(4, m(f(2, "run_command"), f(3, args))))
+        pb = m(f(1, GENERIC), f(4, 3), f(5, md), f(P_GENERIC, f(2, f(1, big_out))))
+        step = context_report.Step(0, pb, GENERIC, 3, md)
+        self.assertFalse(hasattr(step, "__dict__"))
+        for attr in step.__slots__:
+            val = getattr(step, attr)
+            self.assertNotIsInstance(val, context_report.Msg, f"slot {attr} retained Msg")
+            self.assertNotIsInstance(val, (bytes, bytearray), f"slot {attr} retained raw bytes")
+            if isinstance(val, tuple):
+                for item in val:
+                    self.assertNotIsInstance(item, context_report.Msg)
+                    self.assertNotIsInstance(item, (bytes, bytearray))
+        # post_turn_tokens still reflects the dropped 20k output payload.
+        self.assertEqual(step.post_turn_tokens, step.tokens + 5_000)
+
+
 class FormatTest(unittest.TestCase):
     def test_model_label(self):
         cases = {

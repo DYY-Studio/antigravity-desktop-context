@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 from urllib.parse import unquote, urlparse
 
 # --- protobuf ----------------------------------------------------------------
@@ -642,16 +643,11 @@ class Step:
 
         subagent_meta: tuple[str, str, str] | None = None
         if generic_res_bytes and (tool == "invoke_subagent" or cur_type == 127):
-            tc_skip = cur_type != 127 and (
-                (tc is not None and bool(tc_name) and tc_name != "invoke_subagent")
-                or (tc is None and generic_pb is None)
-            )
-            if not tc_skip:
-                m_sub = UUID_RE.search(generic_res_bytes.decode("utf-8", errors="replace"))
-                if m_sub:
-                    role = str(args.get("Role") or "").strip().strip('"')
-                    type_name = str(args.get("TypeName") or "").strip().strip('"')
-                    subagent_meta = (m_sub.group(1), role, type_name)
+            m_sub = UUID_RE.search(generic_res_bytes.decode("utf-8", errors="replace"))
+            if m_sub:
+                role = str(args.get("Role") or "").strip().strip('"')
+                type_name = str(args.get("TypeName") or "").strip().strip('"')
+                subagent_meta = (m_sub.group(1), role, type_name)
         self.subagent_meta = subagent_meta
 
         status_name = "done" if (flags & _FLAG_DETACHED_BG) else STEP_STATUS_NAMES.get(cur_status, "done")
@@ -675,9 +671,11 @@ def effective_budget_tokens(steps: list[Step], gen: Msg | None, st: dict) -> int
     if st.get("compacted"):
         return st["total"]
     ckpt_pos = -1
-    for i, s in enumerate(steps):
+    for i in range(len(steps) - 1, -1, -1):
+        s = steps[i]
         if s.ck is not None and s.status == STATUS_DONE:
             ckpt_pos = i
+            break
     pos_last = -1
     prefix_tok = 0
     for i in range(len(steps) - 1, ckpt_pos, -1):
@@ -766,7 +764,7 @@ def detect_system_files(home: str, workspace: str | None, app_dir: str) -> list[
     return [(p, 0) for p in found]
 
 
-def collect_stats(steps: list[Step], gen: Msg | None, limit: int) -> dict:
+def collect_stats(steps: list[Step], gen: Msg | None, limit: int, prefix: dict | None = None) -> dict:
     st = {k: 0 for k in (
         "user", "agent", "tool", "checkpoint", "system_messages", "system_prompt", "system_tools",
         "system_overhead", "rules", "skills", "subagents", "legacy_workflows", "workflows",
@@ -774,8 +772,6 @@ def collect_stats(steps: list[Step], gen: Msg | None, limit: int) -> dict:
     )}
     st["has_breakdown"] = False
     st["active_checkpoint"] = -1
-    checkpoints, knowledge, artifacts, skill_files = [], [], [], []
-    seen_k, seen_a, seen_s = set(), set(), set()
 
     chat = gen.msg(1) if gen is not None else None
     chat_start = chat.msg(9) if chat is not None else None
@@ -783,7 +779,28 @@ def collect_stats(steps: list[Step], gen: Msg | None, limit: int) -> dict:
     has_newer = newer_step is not None
     st["compacted"] = has_newer
 
-    for pos, step in enumerate(steps):
+    if prefix is not None and not has_newer:
+        ps = prefix["stats"]
+        st["user"] = ps["user"]
+        st["agent"] = ps["agent"]
+        st["tool"] = ps["tool"]
+        st["checkpoint"] = ps["checkpoint"]
+        st["system_messages"] = ps["system_messages"]
+        checkpoints = list(ps["checkpoints"])
+        knowledge = list(ps["knowledge"])
+        artifacts = list(ps["artifacts"])
+        skill_files = list(ps["skill_files"])
+        seen_k = set(ps["seen_k"])
+        seen_a = set(ps["seen_a"])
+        seen_s = set(ps["seen_s"])
+        start_pos = prefix["len"]
+    else:
+        checkpoints, knowledge, artifacts, skill_files = [], [], [], []
+        seen_k, seen_a, seen_s = set(), set(), set()
+        start_pos = 0
+
+    for pos in range(start_pos, len(steps)):
+        step = steps[pos]
         cat = step_category(step.type)
         tok = step.tokens
         counted = 0 if has_newer and newer_pos > pos else tok
@@ -924,14 +941,19 @@ def empty_cache_stats() -> dict:
     }
 
 
-def collect_cache_stats(steps: list[Step], gen: Msg | None = None) -> dict:
-    turns = 0
-    total_input = 0
-    total_cache_read = 0
-    last_input = 0
-    last_cache_read = 0
+def collect_cache_stats(steps: list[Step], gen: Msg | None = None, prefix: dict | None = None) -> dict:
+    if prefix is not None:
+        turns, total_input, total_cache_read, last_input, last_cache_read = prefix["cache"]
+        start_pos = prefix["len"]
+    else:
+        turns = 0
+        total_input = 0
+        total_cache_read = 0
+        last_input = 0
+        last_cache_read = 0
+        start_pos = 0
 
-    for s in steps:
+    for s in steps[start_pos:]:
         if s.usage is None:
             continue
         inp, out_tok, cache, _, _, _ = s.usage
@@ -984,21 +1006,31 @@ def empty_output_stats() -> dict:
     }
 
 
-def collect_output_stats(steps: list[Step], gen: Msg | None = None) -> dict:
-    turns = 0
-    total_out = 0
-    timed_out = 0
-    total_dur = 0.0
-    last_out = 0
-    last_think = 0
-    last_resp = 0
-    last_ttft = 0.0
-    last_stream = 0.0
-    last_dur = 0.0
-    last_sig = (0, 0, 0)
-    last_step_timed = False
+def collect_output_stats(steps: list[Step], gen: Msg | None = None, prefix: dict | None = None) -> dict:
+    if prefix is not None:
+        (
+            turns, total_out, timed_out, total_dur,
+            last_out, last_think, last_resp,
+            last_ttft, last_stream, last_dur,
+            last_sig, last_step_timed,
+        ) = prefix["output"]
+        start_pos = prefix["len"]
+    else:
+        turns = 0
+        total_out = 0
+        timed_out = 0
+        total_dur = 0.0
+        last_out = 0
+        last_think = 0
+        last_resp = 0
+        last_ttft = 0.0
+        last_stream = 0.0
+        last_dur = 0.0
+        last_sig = (0, 0, 0)
+        last_step_timed = False
+        start_pos = 0
 
-    for s in steps:
+    for s in steps[start_pos:]:
         if s.usage is None:
             continue
         inp, out_tok, cache, _, think_tok, resp_tok = s.usage
@@ -1383,6 +1415,46 @@ def _load_tmb_only(db_path: Path) -> tuple[bool, Msg | None]:
             conn.close()
 
 
+PREFIX_ADVANCE_BATCH = 16
+DIR_FULL_SCAN_TTL_SECONDS = 30.0
+
+
+def _remove_dir_lineage(dir_cache: dict, meta: dict, sub_id: str) -> None:
+    old = dir_cache.pop(sub_id, None)
+    if old is not None:
+        _, old_p, old_r, _, _ = old
+        cbc = meta["children_by_conv"]
+        for owner in (old_p, old_r):
+            if owner:
+                s = cbc.get(owner)
+                if s is not None:
+                    s.discard(sub_id)
+                    if not s:
+                        cbc.pop(owner, None)
+    meta["pending_lineage"].discard(sub_id)
+
+
+def _set_dir_lineage(
+    dir_cache: dict,
+    meta: dict,
+    sub_id: str,
+    stamp: tuple[int, int, int, int],
+    p_id: str,
+    r_id: str,
+    lineage: dict | None,
+    db_mtime_ns: int,
+) -> None:
+    _remove_dir_lineage(dir_cache, meta, sub_id)
+    dir_cache[sub_id] = (stamp, p_id, r_id, lineage, db_mtime_ns)
+    if lineage is None:
+        meta["pending_lineage"].add(sub_id)
+    else:
+        cbc = meta["children_by_conv"]
+        for owner in (p_id, r_id):
+            if owner:
+                cbc.setdefault(owner, set()).add(sub_id)
+
+
 class ReportCache:
     """In-memory incremental cache for persistent worker mode."""
 
@@ -1391,7 +1463,8 @@ class ReportCache:
 
     def __init__(self):
         self.conversations: dict[str, dict] = {}
-        self.dir_lineage: dict[str, dict[str, tuple[tuple[int, int, int, int], str, str, dict | None]]] = {}
+        self.dir_lineage: dict[str, dict[str, tuple[tuple[int, int, int, int], str, str, dict | None, int]]] = {}
+        self.dir_meta: dict[str, dict] = {}
         self.subagent_summaries: dict[str, tuple[tuple, dict]] = {}
         self.catalogs: dict[str, tuple[tuple[int, int], dict]] = {}
 
@@ -1468,6 +1541,7 @@ class ReportCache:
                     idxs = entry["idxs"]
                     idx_to_pos = entry["idx_to_pos"]
                     pending = entry["pending_idxs"]
+                    min_mod_pos = tail_pos
 
                     # Refresh previously in-flight historical steps
                     for r in updated_old:
@@ -1476,6 +1550,8 @@ class ReportCache:
                         if pos is not None and pos < tail_pos:
                             st = Step(pos, r[4] or b"", r[1], r[2], r[3])
                             steps[pos] = st
+                            if pos < min_mod_pos:
+                                min_mod_pos = pos
                             if st.status in INFLIGHT_STEP_STATUSES:
                                 pending.add(r_idx)
                             else:
@@ -1498,6 +1574,9 @@ class ReportCache:
                         idx_to_pos[r_idx] = pos
                         if st.status in INFLIGHT_STEP_STATUSES:
                             pending.add(r_idx)
+                    prefix = entry.get("prefix")
+                    if prefix is not None and min_mod_pos < prefix["len"]:
+                        entry["prefix"] = None
                     reused = True
 
             if not reused:
@@ -1514,6 +1593,7 @@ class ReportCache:
                     "idxs": idxs,
                     "idx_to_pos": idx_to_pos,
                     "pending_idxs": pending,
+                    "prefix": None,
                     "gen_sig": None,
                     "gen": None,
                     "tmb": None,
@@ -1580,19 +1660,6 @@ def parse_trajectory_lineage(tmb: Msg | None, conv_id: str) -> dict:
         "created_at": created_at,
         "subagent_info": subagent_info,
     }
-
-
-def step_timestamps(steps: list[Step], created_at: int = 0) -> tuple[int, int, int]:
-    start_ts = created_at
-    if not start_ts and steps and steps[0].t_start_sec > 0:
-        start_ts = steps[0].t_start_sec
-    end_ts = start_ts
-    for step in reversed(steps):
-        if step.t_end_sec > 0:
-            end_ts = max(start_ts, step.t_end_sec)
-            break
-    duration = max(0, end_ts - start_ts) if start_ts and end_ts else 0
-    return start_ts, end_ts, duration
 
 
 def _is_detached_background_step(step: Step) -> bool:
@@ -1793,174 +1860,466 @@ def _finalize_llm_entry(entry: dict) -> dict:
     return entry
 
 
-def aggregate_observed_steps(
+def _clone_obs_entry(e: dict) -> dict:
+    c = dict(e)
+    if "_tools" in c:
+        c["_tools"] = list(c["_tools"])
+    return c
+
+
+def _feed_observed_step(step: Step, state: list, is_subagent: bool) -> None:
+    """Advance observed-step aggregation state by one step."""
+    entries, active_llm, last_pr_entry, prev_pr_sig, prev_ready_ts, pending_retries, pre_retry_ready_ts = state
+
+    if step.type == 14 or (step.flags & _FLAG_HAS_UI):
+        state[1] = None
+        pending_retries.clear()
+        state[6] = 0.0
+        ts = _step_last_timestamp(step)
+        state[4] = ts if ts > 0.0 else 0.0
+        return
+
+    if step.type == 23 or step.ck is not None:
+        state[1] = None
+        pending_retries.clear()
+        state[6] = 0.0
+        if step.status not in INFLIGHT_STEP_STATUSES:
+            ts = _step_last_timestamp(step)
+            state[4] = ts if ts > 0.0 else 0.0
+        else:
+            state[4] = 0.0
+        ck_sum = summarize_step(step, is_subagent=is_subagent)
+        if ck_sum is not None:
+            entries.append({
+                "idx": step.pos,
+                "end_idx": step.pos,
+                "kind": "checkpoint",
+                "phase": ck_sum.get("phase", "done"),
+                "status": ck_sum["status"],
+                "tool": "checkpoint",
+                "label": ck_sum["label"],
+                "detail": ck_sum["detail"],
+                **_extract_step_metrics(step),
+            })
+        return
+
+    err_info = _parse_error_step(step)
+    if err_info is not None:
+        if err_info["is_terminal"]:
+            pending_retries.clear()
+            state[6] = 0.0
+            state[4] = 0.0
+        else:
+            if not pending_retries:
+                state[6] = prev_ready_ts
+            pending_retries.append(err_info)
+            state[4] = 0.0
+        return
+
+    if step.type == 15 or step.pr is not None:
+        if last_pr_entry is not None and last_pr_entry["has_usage"]:
+            state[3] = (
+                last_pr_entry["input_tokens"],
+                last_pr_entry["output_tokens"],
+                last_pr_entry["cache_read_tokens"],
+            )
+        resp_line, think_line = step.pr if step.pr is not None else ("", "")
+        in_flight = step.status in INFLIGHT_STEP_STATUSES
+        status_name = "generating" if in_flight else STEP_STATUS_NAMES.get(step.status, "done")
+        t_create = step.t_create
+        extra_md_retries = step.retry_meta[0] if step.retry_meta is not None else 0
+        retry_count = len(pending_retries) + extra_md_retries
+        prep_seconds: float | None = None
+        retry_seconds: float | None = None
+        retry_reason = ""
+        retry_attempt = 0
+        if retry_count > 0:
+            retry_reason = pending_retries[-1]["reason"] if pending_retries else ""
+            last_att = pending_retries[-1]["attempt"] if pending_retries else None
+            retry_attempt = max(retry_count + 1, (last_att + 1) if last_att else (retry_count + 1))
+            retry_base_ts = pre_retry_ready_ts or (pending_retries[0]["ts"] if pending_retries else 0.0)
+            if t_create > 0.0 and retry_base_ts > 0.0 and t_create >= retry_base_ts:
+                retry_seconds = round(t_create - retry_base_ts, 2)
+        elif t_create > 0.0 and prev_ready_ts > 0.0 and t_create >= prev_ready_ts:
+            prep_seconds = round(t_create - prev_ready_ts, 2)
+        pending_retries.clear()
+        state[6] = 0.0
+        state[4] = 0.0
+        entry = {
+            "idx": step.pos,
+            "end_idx": step.pos,
+            "kind": "llm",
+            "phase": "done",
+            "status": status_name,
+            "tool": "response",
+            "label": "",
+            "detail": "",
+            "prep_seconds": prep_seconds,
+            "retry_count": retry_count,
+            "retry_seconds": retry_seconds,
+            "retry_reason": retry_reason,
+            "_tools": [],
+            "_resp_line": resp_line,
+            "_think_line": think_line,
+            "_in_flight": in_flight,
+            "_retry_attempt": retry_attempt,
+            **_extract_step_metrics(step),
+        }
+        entries.append(entry)
+        state[1] = entry
+        state[2] = entry
+        return
+
+    if step.type == 101:  # SYSTEM_MESSAGE (e.g. subagent notification / timer wakeup)
+        ts = _step_last_timestamp(step)
+        if ts > prev_ready_ts:
+            state[4] = ts
+        return
+
+    tsum = summarize_step(step, is_subagent=is_subagent)
+    if tsum is None:
+        return
+    pending_retries.clear()
+    state[6] = 0.0
+    if step.status not in INFLIGHT_STEP_STATUSES:
+        ts = _step_last_timestamp(step)
+        if ts > prev_ready_ts:
+            state[4] = ts
+    elif _is_detached_background_step(step):
+        t_done = step.t_end8 or step.t_end7
+        if t_done > prev_ready_ts:
+            state[4] = t_done
+    if active_llm is not None:
+        active_llm["_tools"].append(tsum)
+        active_llm["end_idx"] = step.pos
+        t_status = tsum["status"]
+        if t_status in ("running", "pending", "waiting", "generating"):
+            t_start = _step_start_timestamp(step)
+            if t_start > 0.0:
+                active_llm["active_tool_started_at"] = round(t_start, 2)
+            if active_llm["status"] in ("done", "generating", "waiting_ttft", "retrying"):
+                active_llm["status"] = "running"
+        elif t_status == "error":
+            active_llm["status"] = "error"
+        elif t_status == "canceled" and active_llm["status"] == "done":
+            active_llm["status"] = "canceled"
+    else:
+        t_start = _step_start_timestamp(step)
+        entries.append({
+            "idx": step.pos,
+            "end_idx": step.pos,
+            "kind": "tool",
+            "phase": "running" if tsum["status"] in ("running", "pending", "waiting", "generating") else "done",
+            "status": tsum["status"],
+            "tool": tsum["tool"],
+            "label": tsum["label"],
+            "detail": tsum["detail"],
+            "has_usage": False,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "thinking_tokens": 0,
+            "response_tokens": 0,
+            "cache_read_tokens": 0,
+            "ttft_seconds": None,
+            "duration_seconds": None,
+            "started_at": round(t_start, 2) if t_start > 0.0 else None,
+        })
+
+
+def _ensure_prefix(conv_entry: dict, conv_id: str, is_subagent: bool, max_recent: int = MAIN_RECENT_STEPS_MAX) -> dict:
+    """Maintain a frozen incremental prefix cache over steps[:safe_end] inside conv_entry."""
+    steps: list[Step] = conv_entry["steps"]
+    pending = conv_entry["pending_idxs"]
+    idx_to_pos = conv_entry["idx_to_pos"]
+    first_pending_pos = (
+        min((idx_to_pos[i] for i in pending if i in idx_to_pos), default=len(steps))
+        if pending
+        else len(steps)
+    )
+    safe_end = min(first_pending_pos, max(0, len(steps) - 4))
+    keep_tail = max_recent + 2
+
+    prefix = conv_entry.get("prefix")
+    if prefix is not None and (
+        prefix["is_subagent"] != is_subagent
+        or prefix["conv_id"] != conv_id
+        or prefix["len"] > safe_end
+        or prefix["keep_tail"] < keep_tail
+    ):
+        prefix = None
+
+    if prefix is not None and safe_end - prefix["len"] < PREFIX_ADVANCE_BATCH:
+        return prefix
+
+    if prefix is None:
+        prefix = {
+            "len": 0,
+            "conv_id": conv_id,
+            "is_subagent": is_subagent,
+            "keep_tail": keep_tail,
+            "stats": {
+                "user": 0,
+                "agent": 0,
+                "tool": 0,
+                "checkpoint": 0,
+                "system_messages": 0,
+                "checkpoints": [],
+                "knowledge": [],
+                "artifacts": [],
+                "skill_files": [],
+                "seen_k": set(),
+                "seen_a": set(),
+                "seen_s": set(),
+            },
+            "cache": (0, 0, 0, 0, 0),
+            "output": (0, 0, 0, 0.0, 0, 0, 0, 0.0, 0.0, 0.0, (0, 0, 0), False),
+            "last_ts_sec": 0,
+            "has_reported": False,
+            "last_two_raw": [],
+            "obs": {
+                "dropped_count": 0,
+                "tail_entries": [],
+                "active_llm_is_last": False,
+                "last_pr_idx_in_tail": None,
+                "last_pr_detached": None,
+                "prev_pr_sig": (0, 0, 0),
+                "prev_ready_ts": 0.0,
+                "pending_retries": [],
+                "pre_retry_ready_ts": 0.0,
+            },
+            "step_subagents": {},
+            "subagent_next_order": 0,
+        }
+
+    prev_len = prefix["len"]
+    if safe_end <= prev_len:
+        conv_entry["prefix"] = prefix
+        return prefix
+
+    ps = prefix["stats"]
+    seen_k, seen_a, seen_s = ps["seen_k"], ps["seen_a"], ps["seen_s"]
+    checkpoints, knowledge, artifacts, skill_files = (
+        ps["checkpoints"], ps["knowledge"], ps["artifacts"], ps["skill_files"]
+    )
+    c_turns, c_in, c_cache, c_last_in, c_last_cache = prefix["cache"]
+    (
+        o_turns, o_total_out, o_timed_out, o_total_dur,
+        o_last_out, o_last_think, o_last_resp,
+        o_last_ttft, o_last_stream, o_last_dur,
+        o_last_sig, o_last_timed,
+    ) = prefix["output"]
+    last_ts_sec = prefix["last_ts_sec"]
+    has_reported = prefix["has_reported"]
+    last_two_raw = list(prefix["last_two_raw"])
+
+    obs = prefix["obs"]
+    entries = obs["tail_entries"]
+    active_llm = entries[-1] if (obs["active_llm_is_last"] and entries) else None
+    pr_off = obs["last_pr_idx_in_tail"]
+    if pr_off is not None and 0 <= pr_off < len(entries):
+        last_pr_entry = entries[pr_off]
+    else:
+        last_pr_entry = obs["last_pr_detached"]
+    obs_state = [
+        entries,
+        active_llm,
+        last_pr_entry,
+        obs["prev_pr_sig"],
+        obs["prev_ready_ts"],
+        obs["pending_retries"],
+        obs["pre_retry_ready_ts"],
+    ]
+    dropped_count = obs["dropped_count"]
+
+    step_subagents = prefix["step_subagents"]
+    sub_order = prefix["subagent_next_order"]
+
+    for pos in range(prev_len, safe_end):
+        s = steps[pos]
+        # 1. stats
+        cat = step_category(s.type)
+        tok = s.tokens
+        if cat == CAT_USER:
+            ps["user"] += tok
+        elif cat == CAT_AGENT:
+            ps["agent"] += tok
+        elif cat == CAT_TOOL:
+            ps["tool"] += tok
+        elif cat == CAT_CHECKPOINT:
+            ps["checkpoint"] += tok
+            if s.ck is not None:
+                ck_idx, _, ck_start, ck_end, ck_intent, _ = s.ck
+                checkpoints.append({
+                    "index": ck_idx,
+                    "start": ck_start,
+                    "end": ck_end,
+                    "intent": ck_intent,
+                })
+        else:
+            ps["system_messages"] += tok
+
+        flags = s.flags
+        if flags & (_FLAG_CA_ARTIFACT | _FLAG_CA_KNOWLEDGE):
+            uri = s.file_refs[0] if s.file_refs is not None else ""
+            short = shorten_path(uri)
+            if (flags & _FLAG_CA_ARTIFACT) and uri not in seen_a:
+                seen_a.add(uri)
+                artifacts.append((short, tok))
+            if (flags & _FLAG_CA_KNOWLEDGE) and uri not in seen_k:
+                seen_k.add(uri)
+                knowledge.append((short, tok))
+        if flags & _FLAG_SKILL_FILE:
+            uri = s.file_refs[1] if s.file_refs is not None else ""
+            if uri not in seen_s:
+                seen_s.add(uri)
+                skill_files.append((shorten_path(uri), tok))
+
+        # 2. cache_stats & 3. output_stats
+        u = s.usage
+        if u is not None:
+            inp, out_tok, cache_r, _, think_tok, resp_tok = u
+            if inp > 0 or out_tok > 0 or cache_r > 0:
+                c_turns += 1
+                c_in += inp
+                c_cache += cache_r
+                c_last_in = inp
+                c_last_cache = cache_r
+            if out_tok > 0:
+                o_total_out += out_tok
+                o_last_out = out_tok
+                o_last_think = think_tok
+                o_last_resp = resp_tok
+                o_last_sig = (inp, out_tok, cache_r)
+                t_create = s.t_create
+                t_view = s.t_view
+                t_end = s.t_end7 or s.t_end8
+                if t_create > 0.0 and t_end > t_create:
+                    dur = t_end - t_create
+                    ttft = max(0.0, min(dur, t_view - t_create)) if t_view >= t_create else 0.0
+                    stream = max(0.0, dur - ttft)
+                    o_turns += 1
+                    o_timed_out += out_tok
+                    o_total_dur += dur
+                    o_last_ttft = ttft
+                    o_last_stream = stream
+                    o_last_dur = dur
+                    o_last_timed = True
+                else:
+                    o_last_timed = False
+
+        # 4. activity timestamps + raw summaries + observed steps
+        if s.t_end_sec > 0:
+            last_ts_sec = s.t_end_sec
+        summ = summarize_step(s, is_subagent=is_subagent)
+        if summ is not None:
+            last_two_raw.append(summ)
+            if len(last_two_raw) > 2:
+                last_two_raw.pop(0)
+            if is_subagent and summ["tool"] == "send_message" and s.status == STATUS_DONE:
+                has_reported = True
+        _feed_observed_step(s, obs_state, is_subagent)
+
+        # 5. subagents from step payloads
+        smeta = s.subagent_meta
+        if smeta is not None:
+            sub_id, role, type_name = smeta
+            if sub_id not in step_subagents:
+                step_subagents[sub_id] = {
+                    "conversation_id": sub_id,
+                    "parent_conversation_id": conv_id,
+                    "root_conversation_id": conv_id,
+                    "nesting_depth": 1,
+                    "role": role,
+                    "type_name": type_name,
+                    "created_at": 0,
+                    "_order": sub_order,
+                }
+                sub_order += 1
+
+    while len(entries) > keep_tail:
+        entries.pop(0)
+        dropped_count += 1
+    active_llm_end = obs_state[1]
+    last_pr_end = obs_state[2]
+    active_llm_is_last = active_llm_end is not None and bool(entries) and active_llm_end is entries[-1]
+    last_pr_idx_in_tail = None
+    last_pr_detached = None
+    if last_pr_end is not None:
+        for i_e in range(len(entries) - 1, -1, -1):
+            if entries[i_e] is last_pr_end:
+                last_pr_idx_in_tail = i_e
+                break
+        else:
+            last_pr_detached = last_pr_end
+
+    prefix["len"] = safe_end
+    prefix["cache"] = (c_turns, c_in, c_cache, c_last_in, c_last_cache)
+    prefix["output"] = (
+        o_turns, o_total_out, o_timed_out, o_total_dur,
+        o_last_out, o_last_think, o_last_resp,
+        o_last_ttft, o_last_stream, o_last_dur,
+        o_last_sig, o_last_timed,
+    )
+    prefix["last_ts_sec"] = last_ts_sec
+    prefix["has_reported"] = has_reported
+    prefix["last_two_raw"] = last_two_raw
+    prefix["obs"] = {
+        "dropped_count": dropped_count,
+        "tail_entries": entries,
+        "active_llm_is_last": active_llm_is_last,
+        "last_pr_idx_in_tail": last_pr_idx_in_tail,
+        "last_pr_detached": last_pr_detached,
+        "prev_pr_sig": obs_state[3],
+        "prev_ready_ts": obs_state[4],
+        "pending_retries": obs_state[5],
+        "pre_retry_ready_ts": obs_state[6],
+    }
+    prefix["subagent_next_order"] = sub_order
+    conv_entry["prefix"] = prefix
+    return prefix
+
+
+def _aggregate_observed_steps_with_prefix(
     steps: list[Step],
     gen: Msg | None = None,
     is_subagent: bool = False,
     term_step_idx: int = -1,
-) -> list[dict]:
-    entries: list[dict] = []
-    active_llm: dict | None = None
-    last_pr_entry: dict | None = None
-    prev_pr_sig = (0, 0, 0)
-    prev_ready_ts = 0.0
-    pending_retries: list[dict] = []
-    pre_retry_ready_ts = 0.0
-
-    for step in steps:
-        if step.type == 14 or (step.flags & _FLAG_HAS_UI):
-            active_llm = None
-            pending_retries.clear()
-            pre_retry_ready_ts = 0.0
-            ts = _step_last_timestamp(step)
-            prev_ready_ts = ts if ts > 0.0 else 0.0
-            continue
-
-        if step.type == 23 or step.ck is not None:
-            active_llm = None
-            pending_retries.clear()
-            pre_retry_ready_ts = 0.0
-            if step.status not in INFLIGHT_STEP_STATUSES:
-                ts = _step_last_timestamp(step)
-                prev_ready_ts = ts if ts > 0.0 else 0.0
-            else:
-                prev_ready_ts = 0.0
-            ck_sum = summarize_step(step, is_subagent=is_subagent)
-            if ck_sum is not None:
-                entries.append({
-                    "idx": step.pos,
-                    "end_idx": step.pos,
-                    "kind": "checkpoint",
-                    "phase": ck_sum.get("phase", "done"),
-                    "status": ck_sum["status"],
-                    "tool": "checkpoint",
-                    "label": ck_sum["label"],
-                    "detail": ck_sum["detail"],
-                    **_extract_step_metrics(step),
-                })
-            continue
-
-        err_info = _parse_error_step(step)
-        if err_info is not None:
-            if err_info["is_terminal"]:
-                pending_retries.clear()
-                pre_retry_ready_ts = 0.0
-                prev_ready_ts = 0.0
-            else:
-                if not pending_retries:
-                    pre_retry_ready_ts = prev_ready_ts
-                pending_retries.append(err_info)
-                prev_ready_ts = 0.0
-            continue
-
-        if step.type == 15 or step.pr is not None:
-            if last_pr_entry is not None and last_pr_entry["has_usage"]:
-                prev_pr_sig = (
-                    last_pr_entry["input_tokens"],
-                    last_pr_entry["output_tokens"],
-                    last_pr_entry["cache_read_tokens"],
-                )
-            resp_line, think_line = step.pr if step.pr is not None else ("", "")
-            in_flight = step.status in INFLIGHT_STEP_STATUSES
-            status_name = "generating" if in_flight else STEP_STATUS_NAMES.get(step.status, "done")
-            t_create = step.t_create
-            extra_md_retries = step.retry_meta[0] if step.retry_meta is not None else 0
-            retry_count = len(pending_retries) + extra_md_retries
-            prep_seconds: float | None = None
-            retry_seconds: float | None = None
-            retry_reason = ""
-            retry_attempt = 0
-            if retry_count > 0:
-                retry_reason = pending_retries[-1]["reason"] if pending_retries else ""
-                last_att = pending_retries[-1]["attempt"] if pending_retries else None
-                retry_attempt = max(retry_count + 1, (last_att + 1) if last_att else (retry_count + 1))
-                retry_base_ts = pre_retry_ready_ts or (pending_retries[0]["ts"] if pending_retries else 0.0)
-                if t_create > 0.0 and retry_base_ts > 0.0 and t_create >= retry_base_ts:
-                    retry_seconds = round(t_create - retry_base_ts, 2)
-            elif t_create > 0.0 and prev_ready_ts > 0.0 and t_create >= prev_ready_ts:
-                prep_seconds = round(t_create - prev_ready_ts, 2)
-            pending_retries.clear()
-            pre_retry_ready_ts = 0.0
-            prev_ready_ts = 0.0
-            entry = {
-                "idx": step.pos,
-                "end_idx": step.pos,
-                "kind": "llm",
-                "phase": "done",
-                "status": status_name,
-                "tool": "response",
-                "label": "",
-                "detail": "",
-                "prep_seconds": prep_seconds,
-                "retry_count": retry_count,
-                "retry_seconds": retry_seconds,
-                "retry_reason": retry_reason,
-                "_tools": [],
-                "_resp_line": resp_line,
-                "_think_line": think_line,
-                "_in_flight": in_flight,
-                "_retry_attempt": retry_attempt,
-                **_extract_step_metrics(step),
-            }
-            entries.append(entry)
-            active_llm = entry
-            last_pr_entry = entry
-            continue
-
-        if step.type == 101:  # SYSTEM_MESSAGE (e.g. subagent notification / timer wakeup)
-            ts = _step_last_timestamp(step)
-            if ts > prev_ready_ts:
-                prev_ready_ts = ts
-            continue
-
-        tsum = summarize_step(step, is_subagent=is_subagent)
-        if tsum is None:
-            continue
-        pending_retries.clear()
-        pre_retry_ready_ts = 0.0
-        if step.status not in INFLIGHT_STEP_STATUSES:
-            ts = _step_last_timestamp(step)
-            if ts > prev_ready_ts:
-                prev_ready_ts = ts
-        elif _is_detached_background_step(step):
-            t_done = step.t_end8 or step.t_end7
-            if t_done > prev_ready_ts:
-                prev_ready_ts = t_done
-        if active_llm is not None:
-            active_llm["_tools"].append(tsum)
-            active_llm["end_idx"] = step.pos
-            t_status = tsum["status"]
-            if t_status in ("running", "pending", "waiting", "generating"):
-                t_start = _step_start_timestamp(step)
-                if t_start > 0.0:
-                    active_llm["active_tool_started_at"] = round(t_start, 2)
-                if active_llm["status"] in ("done", "generating", "waiting_ttft", "retrying"):
-                    active_llm["status"] = "running"
-            elif t_status == "error":
-                active_llm["status"] = "error"
-            elif t_status == "canceled" and active_llm["status"] == "done":
-                active_llm["status"] = "canceled"
+    prefix: dict | None = None,
+) -> tuple[int, list[dict]]:
+    if prefix is not None:
+        obs = prefix["obs"]
+        dropped_count = obs["dropped_count"]
+        entries = [_clone_obs_entry(e) for e in obs["tail_entries"]]
+        active_llm = entries[-1] if (obs["active_llm_is_last"] and entries) else None
+        pr_off = obs["last_pr_idx_in_tail"]
+        if pr_off is not None and 0 <= pr_off < len(entries):
+            last_pr_entry = entries[pr_off]
+        elif obs["last_pr_detached"] is not None:
+            last_pr_entry = _clone_obs_entry(obs["last_pr_detached"])
         else:
-            t_start = _step_start_timestamp(step)
-            entries.append({
-                "idx": step.pos,
-                "end_idx": step.pos,
-                "kind": "tool",
-                "phase": "running" if tsum["status"] in ("running", "pending", "waiting", "generating") else "done",
-                "status": tsum["status"],
-                "tool": tsum["tool"],
-                "label": tsum["label"],
-                "detail": tsum["detail"],
-                "has_usage": False,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "thinking_tokens": 0,
-                "response_tokens": 0,
-                "cache_read_tokens": 0,
-                "ttft_seconds": None,
-                "duration_seconds": None,
-                "started_at": round(t_start, 2) if t_start > 0.0 else None,
-            })
+            last_pr_entry = None
+        state = [
+            entries,
+            active_llm,
+            last_pr_entry,
+            obs["prev_pr_sig"],
+            obs["prev_ready_ts"],
+            list(obs["pending_retries"]),
+            obs["pre_retry_ready_ts"],
+        ]
+        start_pos = prefix["len"]
+    else:
+        dropped_count = 0
+        entries = []
+        state = [entries, None, None, (0, 0, 0), 0.0, [], 0.0]
+        start_pos = 0
+
+    for step in steps[start_pos:]:
+        _feed_observed_step(step, state, is_subagent)
+
+    last_pr_entry = state[2]
+    prev_pr_sig = state[3]
+    pending_retries = state[5]
 
     if pending_retries and (term_step_idx < 0 or term_step_idx < pending_retries[-1]["idx"]):
         last_r = pending_retries[-1]
@@ -2035,6 +2394,16 @@ def aggregate_observed_steps(
                     e["label"] = e["label"].replace("Compacting context…", "Compacted context", 1)
         if e["kind"] == "llm":
             _finalize_llm_entry(e)
+    return dropped_count + len(entries), entries
+
+
+def aggregate_observed_steps(
+    steps: list[Step],
+    gen: Msg | None = None,
+    is_subagent: bool = False,
+    term_step_idx: int = -1,
+) -> list[dict]:
+    _, entries = _aggregate_observed_steps_with_prefix(steps, gen, is_subagent, term_step_idx, prefix=None)
     return entries
 
 
@@ -2046,16 +2415,38 @@ def collect_activity_summary(
     term_step_idx: int,
     is_subagent: bool = False,
     max_recent: int = MAIN_RECENT_STEPS_MAX,
+    prefix: dict | None = None,
 ) -> dict:
-    start_ts, end_ts, duration = step_timestamps(steps, created_at)
-    raw_summaries: list[dict] = []
-    has_reported = False
-    for s in steps:
+    if prefix is not None:
+        start_ts = created_at
+        if not start_ts and steps and steps[0].t_start_sec > 0:
+            start_ts = steps[0].t_start_sec
+        end_ts_sec = prefix["last_ts_sec"]
+        raw_summaries = list(prefix["last_two_raw"])
+        has_reported = prefix["has_reported"]
+        start_pos = prefix["len"]
+    else:
+        start_ts = created_at
+        if not start_ts and steps and steps[0].t_start_sec > 0:
+            start_ts = steps[0].t_start_sec
+        end_ts_sec = 0
+        raw_summaries = []
+        has_reported = False
+        start_pos = 0
+
+    for s in steps[start_pos:]:
+        if s.t_end_sec > 0:
+            end_ts_sec = s.t_end_sec
         summary = summarize_step(s, is_subagent=is_subagent)
         if summary is not None:
             raw_summaries.append(summary)
+            if len(raw_summaries) > 2:
+                raw_summaries.pop(0)
             if is_subagent and summary["tool"] == "send_message" and s.status == STATUS_DONE:
                 has_reported = True
+
+    end_ts = max(start_ts, end_ts_sec) if end_ts_sec > 0 else start_ts
+    duration = max(0, end_ts - start_ts) if start_ts and end_ts else 0
 
     last_step = steps[-1] if steps else None
     last_detached_bg = bool(last_step is not None and _is_detached_background_step(last_step))
@@ -2067,11 +2458,12 @@ def collect_activity_summary(
     last_summary = raw_summaries[-1] if (raw_summaries and last_step is not None and raw_summaries[-1]["idx"] == last_step.pos) else None
     last_err = _parse_error_step(last_step) if last_step is not None else None
 
-    observed = aggregate_observed_steps(
+    observed_count, observed = _aggregate_observed_steps_with_prefix(
         steps,
         gen,
         is_subagent=is_subagent,
         term_step_idx=term_step_idx,
+        prefix=prefix,
     )
     tail_observed = observed[-1] if observed else None
     tail_retrying = bool(tail_observed is not None and tail_observed["status"] == "retrying" and not last_terminated)
@@ -2187,7 +2579,7 @@ def collect_activity_summary(
         "last_step_is_compact_cmd": last_step_is_compact_cmd,
         "last_step_at": last_step_at,
         "step_count": len(steps),
-        "observed_step_count": len(observed),
+        "observed_step_count": observed_count,
         "created_at": start_ts,
         "last_active_at": end_ts,
         "duration_seconds": duration,
@@ -2201,16 +2593,58 @@ def collect_activity_summary(
 UUID_RE = re.compile(r'"conversationId"\s*:\s*"([0-9a-fA-F-]{36})"')
 
 
+def _merge_dir_subagent(
+    found: dict[str, dict],
+    order: int,
+    conv_id: str,
+    sub_id: str,
+    p_id: str,
+    r_id: str,
+    lineage: dict,
+) -> int:
+    sinfo = lineage["subagent_info"] or {}
+    entry = found.get(sub_id)
+    if entry is None:
+        found[sub_id] = {
+            "conversation_id": sub_id,
+            "parent_conversation_id": p_id or conv_id,
+            "root_conversation_id": r_id or conv_id,
+            "nesting_depth": sinfo.get("nesting_depth") or 1,
+            "role": sinfo.get("role") or "",
+            "type_name": sinfo.get("type_name") or "",
+            "created_at": lineage["created_at"],
+            "_order": order,
+        }
+        return order + 1
+    if not entry["role"] and sinfo.get("role"):
+        entry["role"] = sinfo["role"]
+    if not entry["type_name"] and sinfo.get("type_name"):
+        entry["type_name"] = sinfo["type_name"]
+    if sinfo.get("nesting_depth"):
+        entry["nesting_depth"] = sinfo["nesting_depth"]
+    if lineage["created_at"]:
+        entry["created_at"] = lineage["created_at"]
+    return order
+
+
 def discover_subagents(
     conv_id: str,
     steps: list[Step],
     conv_dir: Path,
     cache: ReportCache | None = None,
+    prefix: dict | None = None,
+    extra_subagent_ids: list[str] | set[str] | None = None,
 ) -> list[dict]:
-    found: dict[str, dict] = {}
-    order = 0
+    if prefix is not None:
+        found: dict[str, dict] = {k: dict(v) for k, v in prefix["step_subagents"].items()}
+        order = prefix["subagent_next_order"]
+        start_pos = prefix["len"]
+    else:
+        found = {}
+        order = 0
+        start_pos = 0
 
-    for step in steps:
+    for step in steps[start_pos:]:
         meta = step.subagent_meta
         if meta is None:
             continue
@@ -2231,9 +2665,90 @@ def discover_subagents(
     if conv_dir.is_dir():
         resolved_dir = conv_dir.resolve()
         dir_key = str(resolved_dir)
-        dir_cache = cache.dir_lineage.setdefault(dir_key, {}) if cache is not None else None
+        if cache is not None:
+            dir_cache = cache.dir_lineage.setdefault(dir_key, {})
+            dmeta = cache.dir_meta.get(dir_key)
+            now = time.monotonic()
+            try:
+                d_st = os.stat(resolved_dir)
+                dir_sig = (d_st.st_mtime_ns, d_st.st_ctime_ns)
+            except OSError:
+                dir_sig = (0, 0)
+            fast_path = (
+                dmeta is not None
+                and dir_sig != (0, 0)
+                and dmeta["dir_sig"] == dir_sig
+                and (now - dmeta["last_full_scan"]) < DIR_FULL_SCAN_TTL_SECONDS
+            )
+            if fast_path:
+                probe_ids = set(dmeta["pending_lineage"])
+                if isinstance(extra_subagent_ids, (list, tuple, set)):
+                    for sid in extra_subagent_ids:
+                        if (
+                            isinstance(sid, str)
+                            and sid
+                            and "/" not in sid
+                            and "\\" not in sid
+                            and sid not in (".", "..")
+                            and Path(sid).name == sid
+                            and sid != conv_id
+                            and (sid not in dir_cache or sid in dmeta["pending_lineage"])
+                        ):
+                            probe_ids.add(sid)
+                for sub_id in probe_ids:
+                    other_db = resolved_dir / f"{sub_id}.db"
+                    if other_db.parent != resolved_dir:
+                        continue
+                    if not other_db.is_file():
+                        _remove_dir_lineage(dir_cache, dmeta, sub_id)
+                        continue
+                    db_st = _file_stat(other_db)
+                    wal_st = _file_stat(f"{other_db}-wal")
+                    stamp = (db_st[0], db_st[1], wal_st[0], wal_st[1])
+                    cached = dir_cache.get(sub_id)
+                    if cached is not None and cached[0] == stamp:
+                        continue
+                    ok, tmb = _load_tmb_only(other_db)
+                    if not ok:
+                        dmeta["pending_lineage"].add(sub_id)
+                        continue
+                    if tmb is None:
+                        _set_dir_lineage(dir_cache, dmeta, sub_id, stamp, "", "", None, db_st[0])
+                    else:
+                        p_id = tmb.str(5)
+                        r_id = tmb.str(6)
+                        lineage = parse_trajectory_lineage(tmb, sub_id)
+                        _set_dir_lineage(dir_cache, dmeta, sub_id, stamp, p_id, r_id, lineage, db_st[0])
+
+                cand_ids = sorted(
+                    dmeta["children_by_conv"].get(conv_id, ()),
+                    key=lambda sid: (dir_cache[sid][4], sid),
+                )
+                for sub_id in cand_ids:
+                    if sub_id == conv_id:
+                        continue
+                    _, p_id, r_id, lineage, _ = dir_cache[sub_id]
+                    if lineage is None or (p_id != conv_id and r_id != conv_id):
+                        continue
+                    order = _merge_dir_subagent(found, order, conv_id, sub_id, p_id, r_id, lineage)
+                return sorted(found.values(), key=lambda x: (x["created_at"] or float("inf"), x["_order"]))
+            if dmeta is None:
+                dmeta = {
+                    "dir_sig": (0, 0),
+                    "last_full_scan": 0.0,
+                    "pending_lineage": set(),
+                    "children_by_conv": {},
+                }
+                cache.dir_meta[dir_key] = dmeta
+        else:
+            dir_cache = None
+            dmeta = None
+            dir_sig = (0, 0)
+            now = 0.0
+
         db_entries: list[tuple[int, str, Path, tuple[int, int]]] = []
         wal_stats: dict[str, tuple[int, int]] = {}
+        scan_ok = True
         try:
             with os.scandir(resolved_dir) as it:
                 for de in it:
@@ -2256,13 +2771,14 @@ def discover_subagents(
                         wal_stats[name[:-7]] = (st.st_mtime_ns, st.st_size)
         except OSError:
             db_entries = []
+            scan_ok = False
 
-        db_entries.sort(key=lambda item: item[0])
+        db_entries.sort(key=lambda item: (item[0], item[1]))
         seen_names: set[str] | None = set() if dir_cache is not None else None
-        for _, sub_id, other_db, db_st in db_entries:
+        for db_mtime_ns, sub_id, other_db, db_st in db_entries:
             if seen_names is not None:
                 seen_names.add(sub_id)
-            if sub_id == conv_id:
+            if dir_cache is None and sub_id == conv_id:
                 continue
             wal_st = wal_stats.get(sub_id, (0, 0))
             stamp = (db_st[0], db_st[1], wal_st[0], wal_st[1])
@@ -2272,6 +2788,8 @@ def discover_subagents(
             else:
                 ok, tmb = _load_tmb_only(other_db)
                 if not ok:
+                    if dmeta is not None:
+                        dmeta["pending_lineage"].add(sub_id)
                     continue
                 if tmb is None:
                     p_id, r_id, lineage = "", "", None
@@ -2279,40 +2797,21 @@ def discover_subagents(
                     p_id = tmb.str(5)
                     r_id = tmb.str(6)
                     lineage = parse_trajectory_lineage(tmb, sub_id)
-                if dir_cache is not None:
-                    dir_cache[sub_id] = (stamp, p_id, r_id, lineage)
-            if lineage is None:
+                if dir_cache is not None and dmeta is not None:
+                    _set_dir_lineage(dir_cache, dmeta, sub_id, stamp, p_id, r_id, lineage, db_mtime_ns)
+            if sub_id == conv_id or lineage is None:
                 continue
             if p_id != conv_id and r_id != conv_id:
                 continue
-            sinfo = lineage["subagent_info"] or {}
-            entry = found.get(sub_id)
-            if entry is None:
-                found[sub_id] = {
-                    "conversation_id": sub_id,
-                    "parent_conversation_id": p_id or conv_id,
-                    "root_conversation_id": r_id or conv_id,
-                    "nesting_depth": sinfo.get("nesting_depth") or 1,
-                    "role": sinfo.get("role") or "",
-                    "type_name": sinfo.get("type_name") or "",
-                    "created_at": lineage["created_at"],
-                    "_order": order,
-                }
-                order += 1
-            else:
-                if not entry["role"] and sinfo.get("role"):
-                    entry["role"] = sinfo["role"]
-                if not entry["type_name"] and sinfo.get("type_name"):
-                    entry["type_name"] = sinfo["type_name"]
-                if sinfo.get("nesting_depth"):
-                    entry["nesting_depth"] = sinfo["nesting_depth"]
-                if lineage["created_at"]:
-                    entry["created_at"] = lineage["created_at"]
+            order = _merge_dir_subagent(found, order, conv_id, sub_id, p_id, r_id, lineage)
 
-        if dir_cache is not None and seen_names is not None:
+        if scan_ok and dir_cache is not None and dmeta is not None and seen_names is not None:
             stale = [k for k in dir_cache if k not in seen_names]
             for k in stale:
-                dir_cache.pop(k, None)
+                _remove_dir_lineage(dir_cache, dmeta, k)
+            dmeta["pending_lineage"].intersection_update(seen_names)
+            dmeta["dir_sig"] = dir_sig
+            dmeta["last_full_scan"] = now
 
     return sorted(found.values(), key=lambda x: (x["created_at"] or float("inf"), x["_order"]))
 
@@ -2570,6 +3069,7 @@ def build_report(
     width: int = 100,
     model_catalog_path: str | None = None,
     cache: ReportCache | None = None,
+    extra_subagent_ids: list[str] | set[str] | None = None,
 ) -> tuple[dict, dict, str, list[tuple[str, int]], list[dict]]:
     conv_id = db_path.stem
     conv_entry = None
@@ -2594,12 +3094,17 @@ def build_report(
 
     catalog_entry = catalog.get(model_id(gen)) or {}
     limit = limit_override if limit_override > 0 else int(catalog_entry.get("maxTokens") or 0) or context_limit(gen)
-    st = collect_stats(steps, gen, limit)
-    cache_stats = collect_cache_stats(steps, gen)
-    output_stats = collect_output_stats(steps, gen)
+    is_subagent = bool(lineage["parent_conversation_id"] or lineage["subagent_info"])
+    prefix = (
+        _ensure_prefix(conv_entry, conv_id, is_subagent, max_recent=MAIN_RECENT_STEPS_MAX)
+        if conv_entry is not None
+        else None
+    )
+    st = collect_stats(steps, gen, limit, prefix=prefix)
+    cache_stats = collect_cache_stats(steps, gen, prefix=prefix)
+    output_stats = collect_output_stats(steps, gen, prefix=prefix)
     model = catalog_entry.get("displayName") or model_name(gen)
     system_files = detect_system_files(os.path.expanduser("~"), workspace, app_dir)
-    is_subagent = bool(lineage["parent_conversation_id"] or lineage["subagent_info"])
     activity = collect_activity_summary(
         steps,
         gen,
@@ -2608,9 +3113,17 @@ def build_report(
         term_step_idx,
         is_subagent=is_subagent,
         max_recent=MAIN_RECENT_STEPS_MAX,
+        prefix=prefix,
     )
 
-    subagent_metas = discover_subagents(conv_id, steps, db_path.parent, cache=cache)
+    subagent_metas = discover_subagents(
+        conv_id,
+        steps,
+        db_path.parent,
+        cache=cache,
+        prefix=prefix,
+        extra_subagent_ids=extra_subagent_ids,
+    )
     sub_cache_cap = max(cache.MAX_SUBAGENTS, len(subagent_metas) + 256) if cache is not None else None
     subagents = sort_subagents([
         collect_subagent_summary(
@@ -2708,6 +3221,7 @@ def run_worker():
                 width=int(req.get("width") or 100),
                 model_catalog_path=req.get("model_catalog") or None,
                 cache=cache,
+                extra_subagent_ids=req.get("known_subagent_ids") or None,
             )
             resp = {"id": req_id, "ok": True, "result": payload}
         except Exception as exc:

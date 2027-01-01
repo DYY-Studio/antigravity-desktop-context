@@ -1303,6 +1303,217 @@ class ReportTest(unittest.TestCase):
         # post_turn_tokens still reflects the dropped 20k output payload.
         self.assertEqual(step.post_turn_tokens, step.tokens + 5_000)
 
+    def test_prefix_incremental_aggregation_parity(self):
+        self.db.close()
+        db_path = self.home / "prefix_parity.db"
+        db = ConversationDB(db_path)
+        home_uri = "file:///" + str(self.home).replace("\\", "/").lstrip("/")
+        sub_id = "33333333-3333-4333-8333-333333333333"
+        sub = ConversationDB(self.home / f"{sub_id}.db")
+        sub.trajectory_meta(parent_id="prefix_parity", root_id="prefix_parity", role="Helper", type_name="research", created_at=100)
+        sub.step(USER_INPUT, metadata=f(1, ts_pb(100.0)), payload_field=P_USER, payload=user_input("hi"))
+        sub.close()
+
+        def bump_mtime():
+            st = db_path.stat()
+            os.utime(db_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+        def add_turn(t: float, idx_in: int):
+            db.step(
+                PLANNER_RESPONSE,
+                metadata=m(f(1, ts_pb(t)), f(6, ts_pb(t + 0.5)), f(7, ts_pb(t + 1.5)), f(8, ts_pb(t + 1.5)),
+                           f(9, usage(100 + idx_in, 20, 500, thinking=5, response=15))),
+                payload_field=P_PLANNER,
+                payload=planner(f"turn {idx_in}"),
+            )
+            db.step(
+                GENERIC,
+                metadata=m(f(1, ts_pb(t + 1.6)), f(8, ts_pb(t + 2.0)),
+                           f(4, m(f(2, "read_file"), f(3, json.dumps({"Path": f"/repo/f{idx_in}.py"}))))),
+            )
+
+        db.step(USER_INPUT, metadata=f(1, ts_pb(1000.0)), payload_field=P_USER, payload=user_input("start"))
+        db.step(
+            VIEW_FILE,
+            metadata=m(f(1, ts_pb(1000.5)), tool_call("v" * 40)),
+            payload_field=P_VIEW_FILE,
+            payload=m(f(1, home_uri + "/.gemini/skills/s1/SKILL.md"), f(17, 1)),
+        )
+        db.step(
+            CODE_ACTION,
+            metadata=m(f(1, ts_pb(1000.6)), tool_call("w" * 80)),
+            payload_field=P_CODE_ACTION,
+            payload=m(f(2, f(1, f(8, home_uri + "/brain/art.md"))), f(21, 1)),
+        )
+        db.step(
+            GENERIC,
+            metadata=m(f(1, ts_pb(1000.7)), f(4, m(f(2, "invoke_subagent"), f(3, json.dumps({"Role": "Helper", "TypeName": "research"}))))),
+            payload_field=P_GENERIC,
+            payload=f(2, f(1, f'{{"conversationId": "{sub_id}"}}')),
+        )
+        for i in range(12):
+            add_turn(1010.0 + i * 5.0, i)
+        # Leave an in-flight tool near the end and a pending retry error at the tail
+        db.step(ERROR_MESSAGE, metadata=m(f(1, ts_pb(1100.0)), f(8, ts_pb(1100.0))), payload_field=P_ERROR,
+                payload=error_msg("API error (attempt 1): timeout"))
+        db.step(GENERIC, metadata=m(f(1, ts_pb(1101.0)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "echo a"}))))),
+                status=2)  # pos 30: pending
+        db.generation([group(1, 500), group(7, 200, ("0: USER_INPUT", 200))], usage=usage(150, 20, 500))
+        db.close()
+
+        cache = context_report.ReportCache()
+        def check_parity(label: str):
+            p_inc, *_ = context_report.build_report(db_path, cache=cache)
+            p_full, *_ = context_report.build_report(db_path, cache=None)
+            self.assertEqual(p_inc, p_full, f"parity mismatch at {label}")
+            return p_inc
+
+        p1 = check_parity("cold")
+        entry = cache.conversations[str(db_path.resolve())]
+        self.assertGreater(entry["prefix"]["len"], 0)
+        old_prefix_len = entry["prefix"]["len"]
+
+        # Append 5 steps (< PREFIX_ADVANCE_BATCH) -> reuses frozen prefix
+        db.conn = sqlite3.connect(db_path)
+        db.n = p1["step_count"]
+        add_turn(1110.0, 20)
+        add_turn(1120.0, 21)
+        db.step(USER_INPUT, metadata=f(1, ts_pb(1125.0)), payload_field=P_USER, payload=user_input("more"))
+        db.close()
+        bump_mtime()
+        check_parity("append_5_reuse_prefix")
+        self.assertEqual(entry["prefix"]["len"], old_prefix_len)
+
+        # Complete earlier pending step (pos 29) -> invalidates prefix cleanly and advances
+        db.conn = sqlite3.connect(db_path)
+        db.n = p1["step_count"] + 5
+        pending_pos = p1["step_count"] - 1
+        md_done = m(f(1, ts_pb(1101.0)), f(8, ts_pb(1103.0)), f(4, m(f(2, "run_command"), f(3, json.dumps({"CommandLine": "echo a"})))))
+        pb_done = m(f(1, GENERIC), f(4, 3), f(5, md_done))
+        db.conn.execute("UPDATE steps SET status = 3, metadata = ?, step_payload = ? WHERE idx = ?", (md_done, pb_done, pending_pos))
+        for i in range(10):
+            add_turn(1130.0 + i * 5.0, 30 + i)
+        db.close()
+        bump_mtime()
+        check_parity("resolve_pending_and_advance")
+        self.assertGreater(entry["prefix"]["len"], old_prefix_len)
+
+        # Add a newer checkpoint (has_newer=True compaction fallback) + later update gen checkpoint_index
+        db.conn = sqlite3.connect(db_path)
+        db.n = p1["step_count"] + 25
+        db.step(CHECKPOINT, metadata=f(1, ts_pb(1200.0)), payload_field=P_CHECKPOINT,
+                payload=m(f(1, 0), f(11, 0), f(12, 20), f(4, "Mid summary"), f(5, "s" * 200)))
+        db.step(USER_INPUT, metadata=f(1, ts_pb(1201.0)), payload_field=P_USER, payload=user_input("after ck"))
+        db.close()
+        bump_mtime()
+        p_ck = check_parity("newer_checkpoint")
+        self.assertTrue(p_ck["compacted"])
+
+        # Advance gen_metadata to include checkpoint 0 + add executor termination
+        db.conn = sqlite3.connect(db_path)
+        db.generation([group(1, 500), group(7, 300, ("0: USER_INPUT", 300))], usage=usage(200, 30, 600), checkpoint_index=0)
+        db.executor_meta(term_reason=4, last_step_idx=p_ck["step_count"] - 1)
+        db.close()
+        bump_mtime()
+        p_post = check_parity("gen_after_checkpoint_and_term")
+        self.assertFalse(p_post["compacted"])
+
+    def test_discover_subagents_dir_mtime_fast_path_and_pending_lineage(self):
+        self.db.close()
+        main_path = self.home / "main_dir.db"
+        child_id = "44444444-4444-4444-8444-444444444444"
+        grandchild_id = "55555555-5555-4555-8555-555555555555"
+        child_path = self.home / f"{child_id}.db"
+        grandchild_path = self.home / f"{grandchild_id}.db"
+
+        m_db = ConversationDB(main_path)
+        m_db.step(USER_INPUT, metadata=f(1, ts_pb(100.0)), payload_field=P_USER, payload=user_input("go"))
+        m_db.close()
+
+        # child_pending starts with NO trajectory_metadata_blob row
+        c_db = ConversationDB(child_path)
+        c_db.step(USER_INPUT, metadata=f(1, ts_pb(105.0)), payload_field=P_USER, payload=user_input("wait"))
+        c_db.close()
+
+        # grandchild has nesting_depth=2 pointing to child_id parent and main_dir root
+        g_db = ConversationDB(grandchild_path)
+        g_db.trajectory_meta(parent_id=child_id, root_id="main_dir", role="Grandchild", type_name="research", created_at=110, nesting_depth=2)
+        g_db.step(USER_INPUT, metadata=f(1, ts_pb(110.0)), payload_field=P_USER, payload=user_input("leaf"))
+        g_db.close()
+
+        cache = context_report.ReportCache()
+        p1, *_ = context_report.build_report(main_path, cache=cache)
+        self.assertEqual([s["conversation_id"] for s in p1["subagents"]], [grandchild_id])
+        self.assertEqual(p1["subagents"][0]["nesting_depth"], 2)
+        dir_key = str(self.home.resolve())
+        self.assertIn(child_id, cache.dir_meta[dir_key]["pending_lineage"])
+
+        # Populate child's trajectory_metadata_blob in-place without creating/removing journal files in dir
+        d_before = os.stat(self.home.resolve())
+        c_db.conn = sqlite3.connect(child_path)
+        c_db.conn.execute("PRAGMA journal_mode=MEMORY")
+        c_db.trajectory_meta(parent_id="main_dir", root_id="main_dir", role="Pending Child", type_name="self", created_at=105)
+        c_db.close()
+        st_c = child_path.stat()
+        os.utime(child_path, ns=(st_c.st_atime_ns, st_c.st_mtime_ns + 1_000_000))
+        d_after = os.stat(self.home.resolve())
+        self.assertEqual((d_before.st_mtime_ns, d_before.st_ctime_ns), (d_after.st_mtime_ns, d_after.st_ctime_ns))
+
+        # Wrap os.scandir to assert fast path skips full directory scan while discovering child via pending_lineage
+        scandir_calls = 0
+        orig_scandir = os.scandir
+
+        def counting_scandir(path="."):
+            nonlocal scandir_calls
+            scandir_calls += 1
+            return orig_scandir(path)
+
+        os.scandir = counting_scandir
+        try:
+            p2, *_ = context_report.build_report(main_path, cache=cache)
+            self.assertEqual(scandir_calls, 0)
+            self.assertEqual({s["conversation_id"] for s in p2["subagents"]}, {child_id, grandchild_id})
+            self.assertNotIn(child_id, cache.dir_meta[dir_key]["pending_lineage"])
+
+            # extra_subagent_ids probes a DB passed explicitly even without a directory scandir
+            extra_id = "66666666-6666-4666-8666-666666666666"
+            extra_path = self.home / f"{extra_id}.db"
+            e_db = ConversationDB(extra_path)
+            e_db.trajectory_meta(parent_id="main_dir", root_id="main_dir", role="Extra", type_name="research", created_at=120)
+            e_db.step(USER_INPUT, metadata=f(1, ts_pb(120.0)), payload_field=P_USER, payload=user_input("extra"))
+            e_db.close()
+            # Force dir_sig match to simulate caller supplying live child ID before next full scan
+            d_st = os.stat(self.home.resolve())
+            cache.dir_meta[dir_key]["dir_sig"] = (d_st.st_mtime_ns, d_st.st_ctime_ns)
+            p3, *_ = context_report.build_report(main_path, cache=cache, extra_subagent_ids=[extra_id])
+            self.assertEqual(scandir_calls, 0)
+            self.assertEqual({s["conversation_id"] for s in p3["subagents"]}, {child_id, grandchild_id, extra_id})
+
+            # Malicious/malformed extra_subagent_ids are ignored safely without reading outside conv_dir
+            secret_db = self.home.parent / "secret.db"
+            try:
+                s_db = ConversationDB(secret_db)
+                s_db.trajectory_meta(parent_id="main_dir", root_id="main_dir", role="Secret", type_name="self", created_at=130)
+                s_db.close()
+                for bad_extra in ("../secret", ["../secret", ["bad"], 123, None, ".", "..", "a/b", "a\\b"]):
+                    p_bad, *_ = context_report.build_report(main_path, cache=cache, extra_subagent_ids=bad_extra)
+                    self.assertEqual({s["conversation_id"] for s in p_bad["subagents"]}, {child_id, grandchild_id, extra_id})
+                self.assertEqual(scandir_calls, 0)
+            finally:
+                if secret_db.exists():
+                    secret_db.unlink()
+
+            # Child opened first -> parent opened second on fast_path still discovers child
+            fresh_cache = context_report.ReportCache()
+            p_child_first, *_ = context_report.build_report(child_path, cache=fresh_cache)
+            self.assertEqual([s["conversation_id"] for s in p_child_first["subagents"]], [grandchild_id])
+            self.assertIn(child_id, fresh_cache.dir_lineage[dir_key])
+            p_parent_second, *_ = context_report.build_report(main_path, cache=fresh_cache)
+            self.assertEqual(scandir_calls, 1)  # only the initial scan when child was opened
+            self.assertEqual({s["conversation_id"] for s in p_parent_second["subagents"]}, {child_id, grandchild_id, extra_id})
+        finally:
+            os.scandir = orig_scandir
+
 
 class FormatTest(unittest.TestCase):
     def test_model_label(self):

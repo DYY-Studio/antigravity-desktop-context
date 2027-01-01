@@ -295,9 +295,12 @@ export function inspectConversationBudget(conversationId, dbPathOverride = '') {
   if (!dbPath || !existsSync(dbPath)) return null;
 
   let db;
+  let inTx = false;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
-    const rows = db.prepare('SELECT idx, step_type, status, metadata, step_payload FROM steps ORDER BY idx').all();
+    db.exec('BEGIN DEFERRED');
+    inTx = true;
+
     const genRow = db.prepare('SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT 1').get();
     const gen = genRow?.data ? new WireMsg(genRow.data) : null;
 
@@ -318,23 +321,34 @@ export function inspectConversationBudget(conversationId, dbPathOverride = '') {
       return { requestBudget: 0, limitTokens, budgetUsedTokens: 0, checkpointCount: 0, lastCheckpoint: null };
     }
 
-    let ckptPos = -1;
+    const ckRows = db.prepare('SELECT idx, status FROM steps WHERE step_type = 23 ORDER BY idx').all();
+    const loadStepStmt = db.prepare('SELECT idx, step_type, status, metadata, step_payload FROM steps WHERE idx = ?');
     let checkpointCount = 0;
+    let lastCkIdx = -1;
     let lastCheckpoint = null;
-    const decoded = rows.map((r, pos) => {
-      const pb = new WireMsg(r.step_payload);
-      const type = pb.has(1) ? pb.int(1) : Number(r.step_type || 0);
-      const status = pb.has(4) ? pb.int(4) : Number(r.status || 0);
-      const md = pb.msg(5) || new WireMsg(r.metadata);
-      const ck = pb.msg(30);
-      if (ck && status === 3) {
-        ckptPos = pos;
+    for (let i = ckRows.length - 1; i >= 0; i--) {
+      const r = ckRows[i];
+      const colStatus = Number(r.status || 0);
+      if (colStatus !== 3 && colStatus !== 0) continue;
+      if (colStatus === 3 && lastCkIdx >= 0) {
         checkpointCount += 1;
+        continue;
+      }
+      const row = loadStepStmt.get(r.idx);
+      const pb = new WireMsg(row?.step_payload);
+      const pbStatus = pb.has(4) ? pb.int(4) : colStatus;
+      const ck = pb.msg(30);
+      if (!ck || pbStatus !== 3) continue;
+      checkpointCount += 1;
+      if (lastCkIdx < 0) {
+        lastCkIdx = Number(row.idx);
+        const md = pb.msg(5) || new WireMsg(row.metadata);
         const u = md.msg(9);
         const preTokens = u ? u.int(2) + u.int(5) + u.int(6) : 0;
+        const posRow = db.prepare('SELECT COUNT(*) AS cnt FROM steps WHERE idx < ?').get(lastCkIdx);
         lastCheckpoint = {
-          pos,
-          stepIndex: Number(r.idx ?? pos),
+          pos: Number(posRow?.cnt || 0),
+          stepIndex: lastCkIdx,
           index: ck.int(1),
           start: ck.int(11),
           end: ck.int(12),
@@ -342,35 +356,42 @@ export function inspectConversationBudget(conversationId, dbPathOverride = '') {
           summaryTokens: checkpointSummaryTokens(pb, md),
         };
       }
-      return { pos, idx: Number(r.idx ?? pos), type, status, pb, md, ck };
-    });
+    }
 
-    let posLast = -1;
+    let posLastIdx = -1;
     let prefixTok = 0;
-    for (let i = decoded.length - 1; i > ckptPos; i--) {
-      const s = decoded[i];
-      if (!s.pb.has(20) && s.type !== 15) continue;
-      const u = s.md.msg(9);
+    const prStmt = db.prepare(
+      'SELECT idx, step_type, status, metadata, step_payload FROM steps ' +
+      'WHERE idx > ? AND step_type = 15 ORDER BY idx DESC'
+    );
+    for (const r of prStmt.iterate(lastCkIdx)) {
+      const pb = new WireMsg(r.step_payload);
+      const md = pb.msg(5) || new WireMsg(r.metadata);
+      const u = md.msg(9);
       if (!u) continue;
       const inp = u.int(2);
       const outTok = u.int(3);
       const cacheR = u.int(5);
       const cacheW = u.int(6);
       if (inp + cacheR + cacheW > 0) {
-        posLast = i;
+        posLastIdx = Number(r.idx);
         prefixTok = inp + cacheR + cacheW + outTok;
         break;
       }
     }
 
     let budgetUsedTokens = 0;
-    if (posLast >= 0) {
+    const tailStmt = db.prepare(
+      'SELECT idx, step_type, status, metadata, step_payload FROM steps WHERE idx > ? ORDER BY idx'
+    );
+    if (posLastIdx >= 0) {
       let deltaTok = 0;
-      for (let i = posLast + 1; i < decoded.length; i++) {
-        const s = decoded[i];
-        if (s.ck) continue;
-        const u = s.md.msg(9);
-        deltaTok += u && u.int(3) > 0 ? u.int(3) : estimatePostTurnStepTokens(s.pb, s.md);
+      for (const r of tailStmt.iterate(posLastIdx)) {
+        const pb = new WireMsg(r.step_payload);
+        if (pb.msg(30)) continue;
+        const md = pb.msg(5) || new WireMsg(r.metadata);
+        const u = md.msg(9);
+        deltaTok += u && u.int(3) > 0 ? u.int(3) : estimatePostTurnStepTokens(pb, md);
       }
       budgetUsedTokens = prefixTok + deltaTok;
     } else {
@@ -379,15 +400,15 @@ export function inspectConversationBudget(conversationId, dbPathOverride = '') {
       const breakdown = cwm ? cwm.msg(3) : null;
       if (breakdown) {
         for (const g of breakdown.msgs(1)) {
-          const gtype = g.int(2);
-          if (gtype !== 7) sysTok += g.int(4, true);
+          if (g.int(2) !== 7) sysTok += g.int(4, true);
         }
       }
       let postCkTok = lastCheckpoint ? lastCheckpoint.summaryTokens : 0;
-      for (let i = ckptPos + 1; i < decoded.length; i++) {
-        const s = decoded[i];
-        if (s.ck) continue;
-        postCkTok += estimatePostTurnStepTokens(s.pb, s.md);
+      for (const r of tailStmt.iterate(lastCkIdx)) {
+        const pb = new WireMsg(r.step_payload);
+        if (pb.msg(30)) continue;
+        const md = pb.msg(5) || new WireMsg(r.metadata);
+        postCkTok += estimatePostTurnStepTokens(pb, md);
       }
       budgetUsedTokens = sysTok + postCkTok;
     }
@@ -403,6 +424,11 @@ export function inspectConversationBudget(conversationId, dbPathOverride = '') {
   } catch {
     return null;
   } finally {
+    if (inTx) {
+      try { db?.exec('COMMIT'); } catch {
+        try { db?.exec('ROLLBACK'); } catch { /* ignore */ }
+      }
+    }
     try { db?.close(); } catch { /* ignore */ }
   }
 }

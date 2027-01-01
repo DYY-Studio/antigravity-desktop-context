@@ -1641,6 +1641,66 @@ class ReportTest(unittest.TestCase):
             {"throttledEq": True, "bgDetected": True, "runDetected": True, "idledDetected": True, "postTransDetected": True},
         )
 
+    def test_inspect_conversation_budget_indexed_queries(self):
+        self.db.close()
+        main_mjs = SCRIPT.parent / "main.mjs"
+
+        # 1. 0-checkpoint conversation (backward scan finds latest planner usage + tail delta)
+        no_ck = self.home / "no_ck.db"
+        d1 = ConversationDB(no_ck)
+        d1.step(USER_INPUT, payload_field=P_USER, payload=user_input("hello"))
+        d1.step(PLANNER_RESPONSE, metadata=f(9, usage(10_000, 1_000, 90_000)), payload_field=P_PLANNER, payload=planner("old"))
+        d1.step(PLANNER_RESPONSE, metadata=f(9, usage(20_000, 2_000, 150_000)), payload_field=P_PLANNER, payload=planner("new"))
+        d1.step(GENERIC, metadata=tool_call("a" * 400))  # 100 tokens
+        d1.generation([group(1, 5_000), group(7, 100_000)], max_context=256_000, model="gemini-4-argon-high")
+        d1.close()
+
+        # 2. Multi-checkpoint with non-contiguous idx gaps + cleared old checkpoint + post-ck awaiting generation
+        gap_ck = self.home / "gap_ck.db"
+        d2 = ConversationDB(gap_ck)
+        d2.step(USER_INPUT, payload_field=P_USER, payload=user_input("q0"))  # idx 0
+        # Cleared historical checkpoint (status=5) must not count
+        d2.step(CHECKPOINT, payload_field=P_CHECKPOINT, payload=m(f(1, 0), f(11, 0), f(12, 0), f(4, "old")), status=5)  # idx 1
+        d2.n = 5  # gap: idx 2,3,4 missing
+        d2.step(CHECKPOINT, metadata=f(9, usage(50_000, 0, 150_000)), payload_field=P_CHECKPOINT,
+                payload=m(f(1, 1), f(11, 0), f(12, 4), f(4, "ck1"), f(5, "x" * 400)), status=3)  # idx 5 (pos 2)
+        d2.n = 10  # gap: idx 6..9 missing
+        d2.step(CHECKPOINT, metadata=f(9, usage(60_000, 0, 200_000)), payload_field=P_CHECKPOINT,
+                payload=m(f(1, 2), f(11, 5), f(12, 9), f(4, "ck2"), f(5, "y" * 397)), status=3)  # idx 10 (pos 3)
+        d2.step(USER_INPUT, payload_field=P_USER, payload=user_input("u" * 80))  # idx 11 -> 20 tok
+        d2.generation([group(1, 10_000), group(7, 50_000)], max_context=256_000, model="gemini-4-argon-high")
+        d2.close()
+
+        # 3. reqBudget >= limitTokens early return
+        no_budget = self.home / "no_budget.db"
+        d3 = ConversationDB(no_budget)
+        d3.step(USER_INPUT, payload_field=P_USER, payload=user_input("hi"))
+        d3.generation([group(1, 1_000)], max_context=1_048_576, model="gemini-4-argon-high")
+        d3.close()
+
+        js_code = (
+            f"import {{ inspectConversationBudget }} from {json.dumps(main_mjs.as_uri())};\n"
+            "console.log(JSON.stringify({\n"
+            f"  noCk: inspectConversationBudget('', {json.dumps(str(no_ck))}),\n"
+            f"  gapCk: inspectConversationBudget('', {json.dumps(str(gap_ck))}),\n"
+            f"  noBudget: inspectConversationBudget('', {json.dumps(str(no_budget))}),\n"
+            "}));\n"
+        )
+        out = json.loads(subprocess.check_output(["node", "--input-type=module", "-e", js_code], text=True))
+        self.assertEqual(out["noCk"]["checkpointCount"], 0)
+        self.assertIsNone(out["noCk"]["lastCheckpoint"])
+        self.assertEqual(out["noCk"]["budgetUsedTokens"], 172_100)
+
+        self.assertEqual(out["gapCk"]["checkpointCount"], 2)
+        self.assertEqual(
+            out["gapCk"]["lastCheckpoint"],
+            {"pos": 3, "stepIndex": 10, "index": 2, "start": 5, "end": 9, "preTokens": 260_000, "summaryTokens": 100},
+        )
+        self.assertEqual(out["gapCk"]["budgetUsedTokens"], 10_120)
+
+        self.assertEqual(out["noBudget"]["requestBudget"], 0)
+        self.assertEqual(out["noBudget"]["budgetUsedTokens"], 0)
+
 
 class FormatTest(unittest.TestCase):
     def test_model_label(self):
